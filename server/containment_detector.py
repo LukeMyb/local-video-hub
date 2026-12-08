@@ -1,0 +1,592 @@
+import os
+import sqlite3
+import subprocess
+import sys
+import cv2
+import numpy as np
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from tqdm import tqdm
+
+try:
+    from server.duplicate_detector import (
+        BASE_DIR,
+        MEDIA_DIR,
+        DUPLICATES_DB_PATH,
+        FAVORITES_DB_PATH,
+        normalize_rel_path,
+        collect_video_files,
+        read_nfo_tags,
+    )
+except ImportError:
+    from duplicate_detector import (
+        BASE_DIR,
+        MEDIA_DIR,
+        DUPLICATES_DB_PATH,
+        FAVORITES_DB_PATH,
+        normalize_rel_path,
+        collect_video_files,
+        read_nfo_tags,
+    )
+
+FFMPEG_PATH = os.path.join(BASE_DIR, "bin", "ffmpeg.exe")
+DEFAULT_INTERVAL_SEC = 0.5
+BLANK_STD_THRESHOLD = 4.0
+MAX_BUCKET_POSTINGS = 800  # 頻出ノイズチャンク（黒帯・フェード等）の枝刈り上限
+
+
+def init_containment_db(db_path: str = DUPLICATES_DB_PATH):
+    """内包型重複検出用のタイムラインハッシュテーブルを初期化する"""
+    os.makedirs(os.path.dirname(db_path), exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS video_timeline_hashes (
+                rel_path TEXT PRIMARY KEY,
+                filename TEXT NOT NULL,
+                library TEXT NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime REAL NOT NULL,
+                duration REAL NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                interval_sec REAL NOT NULL,
+                frame_count INTEGER NOT NULL,
+                hashes_blob BLOB NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+
+def get_cached_timeline_count(db_path: str = DUPLICATES_DB_PATH) -> int:
+    """タイムラインハッシュがキャッシュ済みの動画件数を返す"""
+    init_containment_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT COUNT(*) FROM video_timeline_hashes")
+        row = cursor.fetchone()
+        return row[0] if row else 0
+
+
+def remove_cached_timeline_hash(rel_path: str, db_path: str = DUPLICATES_DB_PATH):
+    """ゴミ箱へ移動した動画のタイムラインキャッシュを削除する"""
+    init_containment_db(db_path)
+    norm_rel = rel_path.replace("\\", "/")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM video_timeline_hashes WHERE rel_path = ?", (norm_rel,))
+        conn.commit()
+
+
+def _get_video_header_meta(video_path: str) -> tuple[float, int, int] | None:
+    """OpenCVでヘッダ情報のみ（フレームデコードなし）を高速に取得する"""
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        return None
+    try:
+        fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+        height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+        if width <= 0 or height <= 0:
+            return None
+        duration = (total_frames / fps) if (fps > 0 and total_frames > 0) else 0.0
+        return round(duration, 3), width, height
+    finally:
+        cap.release()
+
+
+def extract_timeline_hashes(
+    video_path: str,
+    interval_sec: float = DEFAULT_INTERVAL_SEC,
+) -> dict | None:
+    """
+    FFmpegパイプを使って定間隔(デフォルト1秒ごと)のフレームを9x8グレースケールで一括抽出し、
+    64bit dHash配列(uint64 BLOB)を生成する。
+    単色フレームは予約値 0 として格納する。
+    """
+    try:
+        stat = os.stat(video_path)
+    except OSError:
+        return None
+
+    meta = _get_video_header_meta(video_path)
+    if meta is None:
+        return None
+    duration, width, height = meta
+
+    ffmpeg_exe = FFMPEG_PATH if os.path.exists(FFMPEG_PATH) else "ffmpeg"
+    fps_expr = f"fps={1.0 / interval_sec:.6g}"
+    cmd = [
+        ffmpeg_exe,
+        "-v", "error",
+        "-i", video_path,
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf", f"{fps_expr},scale=9:8:flags=area,format=gray",
+        "-f", "rawvideo",
+        "-pix_fmt", "gray",
+        "pipe:1",
+    ]
+
+    creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+            timeout=120,
+        )
+    except Exception:
+        return None
+
+    raw = proc.stdout
+    frame_bytes = 9 * 8  # 72 bytes per frame
+    n_frames = len(raw) // frame_bytes
+    if n_frames <= 0:
+        return None
+
+    usable_len = n_frames * frame_bytes
+    frames = np.frombuffer(raw[:usable_len], dtype=np.uint8).reshape(n_frames, 8, 9)
+
+    # 単色フレーム判定（標準偏差が低いフレームは 0 にする）
+    stds = frames.std(axis=(1, 2))
+    is_blank = stds < BLANK_STD_THRESHOLD
+
+    # 横方向勾配 (8x8 = 64bit)
+    diff = (frames[:, :, 1:] > frames[:, :, :-1]).reshape(n_frames, 64)
+    packed = np.packbits(diff, axis=1)  # shape: (n_frames, 8), uint8
+    hashes = np.ascontiguousarray(packed).view(np.uint64).reshape(n_frames).copy()
+
+    # 通常フレームで偶然 0 になった場合は 1 にずらし、単色フレームを確実に 0 にする
+    hashes[(~is_blank) & (hashes == 0)] = np.uint64(1)
+    hashes[is_blank] = np.uint64(0)
+
+    if duration <= 0:
+        duration = round(n_frames * interval_sec, 3)
+
+    rel_path = normalize_rel_path(video_path)
+    parts = rel_path.split("/")
+    library = parts[0] if len(parts) > 1 else ""
+    filename = parts[-1]
+
+    return {
+        "rel_path": rel_path,
+        "filename": filename,
+        "library": library,
+        "file_size": stat.st_size,
+        "mtime": stat.st_mtime,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "interval_sec": interval_sec,
+        "frame_count": n_frames,
+        "hashes_blob": hashes.tobytes(),
+    }
+
+
+def _save_timeline_batch(db_path: str, rows: list[tuple]):
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany("""
+            INSERT OR REPLACE INTO video_timeline_hashes (
+                rel_path, filename, library, file_size, mtime,
+                duration, width, height, interval_sec, frame_count,
+                hashes_blob, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        """, rows)
+        conn.commit()
+
+
+def scan_and_cache_timelines(
+    target_dir: str = MEDIA_DIR,
+    db_path: str = DUPLICATES_DB_PATH,
+    interval_sec: float = DEFAULT_INTERVAL_SEC,
+    force: bool = False,
+    max_workers: int = 4,
+    show_progress: bool = True,
+    progress_callback=None,
+) -> dict:
+    """
+    mediaディレクトリ内の動画を走査し、未キャッシュ・更新済みの動画のタイムラインハッシュを保存する。
+    """
+    init_containment_db(db_path)
+    video_files = collect_video_files(target_dir)
+
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT rel_path, file_size, mtime, interval_sec FROM video_timeline_hashes"
+        )
+        cached_map = {
+            row[0]: (row[1], row[2], row[3]) for row in cursor.fetchall()
+        }
+
+    current_rel_paths = set()
+    to_process = []
+    skipped_count = 0
+
+    for vpath in video_files:
+        rel_path = normalize_rel_path(vpath)
+        current_rel_paths.add(rel_path)
+        try:
+            stat = os.stat(vpath)
+        except OSError:
+            continue
+
+        if not force and rel_path in cached_map:
+            c_size, c_mtime, c_interval = cached_map[rel_path]
+            if (
+                c_size == stat.st_size
+                and abs(c_mtime - stat.st_mtime) < 1e-3
+                and abs(c_interval - interval_sec) < 1e-6
+            ):
+                skipped_count += 1
+                continue
+
+        to_process.append(vpath)
+
+    # MEDIA_DIR全体のスキャン時のみ、存在しなくなったファイルのキャッシュを削除
+    removed_count = 0
+    if os.path.normcase(os.path.abspath(target_dir)) == os.path.normcase(os.path.abspath(MEDIA_DIR)):
+        stale_paths = set(cached_map.keys()) - current_rel_paths
+        if stale_paths:
+            with sqlite3.connect(db_path) as conn:
+                conn.executemany(
+                    "DELETE FROM video_timeline_hashes WHERE rel_path = ?",
+                    [(p,) for p in stale_paths],
+                )
+                conn.commit()
+            removed_count = len(stale_paths)
+
+    processed_count = 0
+    error_count = 0
+    batch_rows = []
+    total_to_process = len(to_process)
+
+    if progress_callback:
+        progress_callback(0, total_to_process)
+
+    if to_process:
+        pbar = tqdm(
+            total=total_to_process,
+            desc="タイムライン抽出中",
+            unit="video",
+            disable=not show_progress,
+            dynamic_ncols=True,
+        )
+        done_so_far = 0
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            future_to_path = {
+                executor.submit(extract_timeline_hashes, vp, interval_sec): vp
+                for vp in to_process
+            }
+            for future in as_completed(future_to_path):
+                try:
+                    sig = future.result()
+                    if sig is not None:
+                        batch_rows.append((
+                            sig["rel_path"],
+                            sig["filename"],
+                            sig["library"],
+                            sig["file_size"],
+                            sig["mtime"],
+                            sig["duration"],
+                            sig["width"],
+                            sig["height"],
+                            sig["interval_sec"],
+                            sig["frame_count"],
+                            sig["hashes_blob"],
+                        ))
+                        processed_count += 1
+                    else:
+                        error_count += 1
+                except Exception:
+                    error_count += 1
+
+                done_so_far += 1
+                pbar.update(1)
+                if progress_callback:
+                    progress_callback(done_so_far, total_to_process)
+
+                if len(batch_rows) >= 100:
+                    _save_timeline_batch(db_path, batch_rows)
+                    batch_rows.clear()
+        pbar.close()
+
+    if batch_rows:
+        _save_timeline_batch(db_path, batch_rows)
+        batch_rows.clear()
+
+    return {
+        "total_files": len(video_files),
+        "processed": processed_count,
+        "skipped_cached": skipped_count,
+        "removed_stale": removed_count,
+        "errors": error_count,
+    }
+
+
+def _verify_containment_alignment(
+    parent_hashes: list[int],
+    child_hashes: list[int],
+    best_offset: int,
+    max_frame_dist: int = 10,
+) -> tuple[float, float, int, int]:
+    """
+    候補オフセット周辺(±1フレームの位相ズレ許容)で子動画の各有効フレームを親動画と精密照合する。
+    戻り値: (coverage, avg_similarity, matched_frames, valid_child_frames)
+    """
+    p_len = len(parent_hashes)
+    valid_child_frames = 0
+    matched_frames = 0
+    total_matched_dist = 0
+
+    for t_c, h_c in enumerate(child_hashes):
+        if h_c == 0:
+            continue
+        valid_child_frames += 1
+
+        center = best_offset + t_c
+        best_dist = 65
+        for cand_p in (center - 1, center, center + 1):
+            if 0 <= cand_p < p_len:
+                h_p = parent_hashes[cand_p]
+                if h_p == 0:
+                    continue
+                d = (h_c ^ h_p).bit_count()
+                if d < best_dist:
+                    best_dist = d
+                    if d == 0:
+                        break
+
+        if best_dist <= max_frame_dist:
+            matched_frames += 1
+            total_matched_dist += best_dist
+
+    if valid_child_frames == 0:
+        return 0.0, 0.0, 0, 0
+
+    coverage = matched_frames / valid_child_frames
+    avg_similarity = (
+        1.0 - (total_matched_dist / (64.0 * matched_frames))
+        if matched_frames > 0
+        else 0.0
+    )
+    return coverage, avg_similarity, matched_frames, valid_child_frames
+
+
+def find_containment_pairs(
+    db_path: str = DUPLICATES_DB_PATH,
+    favorites_db_path: str = FAVORITES_DB_PATH,
+    target_library: str | None = None,
+    min_child_duration: float = 3.0,
+    min_duration_diff: float = 2.0,
+    min_coverage: float = 0.75,
+    min_similarity: float = 0.88,
+    max_vote_dist: int = 8,
+    max_verify_dist: int = 10,
+) -> list[dict]:
+    """
+    キャッシュされたタイムラインハッシュから「親動画(長尺)が子動画(切り抜き)を内包するペア」を検出する。
+    """
+    init_containment_db(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT * FROM video_timeline_hashes ORDER BY duration ASC, rel_path ASC"
+        )
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    favorite_filenames: set[str] = set()
+    if favorites_db_path and os.path.exists(favorites_db_path):
+        try:
+            with sqlite3.connect(favorites_db_path) as fav_conn:
+                fav_cursor = fav_conn.cursor()
+                fav_cursor.execute("SELECT filename FROM favorites")
+                favorite_filenames = {r[0] for r in fav_cursor.fetchall()}
+        except sqlite3.OperationalError:
+            favorite_filenames = set()
+
+    # 実ファイルが存在し、有効フレームを持つ動画のみロード
+    items = []
+    for r in rows:
+        full_path = os.path.join(MEDIA_DIR, r["rel_path"].replace("/", os.sep))
+        if not os.path.exists(full_path):
+            continue
+        arr = np.frombuffer(r["hashes_blob"], dtype=np.uint64)
+        hashes_list = [int(x) for x in arr]
+        valid_indices = [idx for idx, h in enumerate(hashes_list) if h != 0]
+        if len(valid_indices) < 3:
+            continue
+
+        r["full_path"] = full_path
+        r["hashes"] = hashes_list
+        r["valid_indices"] = valid_indices
+        r["aspect"] = (r["width"] / r["height"]) if r["height"] > 0 else 1.0
+        items.append(r)
+
+    n = len(items)
+    if n < 2:
+        return []
+
+    # 1. Multi-Index Hashing (64bit -> 16bit x 4バンド) による転置インデックス構築
+    band_indexes: list[dict[int, list[tuple[int, int]]]] = [
+        defaultdict(list) for _ in range(4)
+    ]
+    for v_idx, item in enumerate(items):
+        hashes = item["hashes"]
+        for t in item["valid_indices"]:
+            h = hashes[t]
+            band_indexes[0][h & 0xFFFF].append((v_idx, t))
+            band_indexes[1][(h >> 16) & 0xFFFF].append((v_idx, t))
+            band_indexes[2][(h >> 32) & 0xFFFF].append((v_idx, t))
+            band_indexes[3][(h >> 48) & 0xFFFF].append((v_idx, t))
+
+    pairs = []
+
+    # 2. 各動画(child)について、より長い動画(parent)に対するオフセット投票を行う
+    for c_idx, child in enumerate(items):
+        if child["duration"] < min_child_duration:
+            continue
+
+        c_hashes = child["hashes"]
+        c_valid = child["valid_indices"]
+        c_valid_count = len(c_valid)
+        c_dur = child["duration"]
+        c_aspect = child["aspect"]
+        c_interval = child["interval_sec"]
+
+        # 投票計算: parent_idx -> { offset -> vote_count }
+        # 同一フレーム(t_c)が複数バンドで同じ(p_idx, t_p)に重複投票しないよう visited で制御
+        votes: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
+
+        for t_c in c_valid:
+            h_c = c_hashes[t_c]
+            chunks = (
+                h_c & 0xFFFF,
+                (h_c >> 16) & 0xFFFF,
+                (h_c >> 32) & 0xFFFF,
+                (h_c >> 48) & 0xFFFF,
+            )
+            seen_for_frame: set[tuple[int, int]] = set()
+
+            for b in range(4):
+                postings = band_indexes[b].get(chunks[b])
+                if not postings or len(postings) > MAX_BUCKET_POSTINGS:
+                    continue
+
+                for p_idx, t_p in postings:
+                    if p_idx <= c_idx:
+                        # items は duration 昇順のため、p_idx > c_idx のみ親候補になり得る
+                        continue
+                    key = (p_idx, t_p)
+                    if key in seen_for_frame:
+                        continue
+                    seen_for_frame.add(key)
+
+                    parent = items[p_idx]
+                    if (parent["duration"] - c_dur) < min_duration_diff:
+                        continue
+                    if abs(parent["aspect"] - c_aspect) > 0.12:
+                        continue
+
+                    # ライブラリ絞り込みが指定されている場合、どちらも対象外ならスキップ
+                    if target_library and (
+                        child["library"] != target_library
+                        and parent["library"] != target_library
+                    ):
+                        continue
+
+                    h_p = parent["hashes"][t_p]
+                    if (h_c ^ h_p).bit_count() <= max_vote_dist:
+                        offset = t_p - t_c
+                        if -2 <= offset <= (len(parent["hashes"]) - len(c_hashes) + 2):
+                            votes[p_idx][offset] += 1
+
+        # 3. 投票が集中した親候補に対して精密検証を実施
+        min_votes_required = max(3, int(c_valid_count * 0.25))
+
+        for p_idx, offset_counts in votes.items():
+            # ±1フレームの揺らぎを合算したベストオフセットを探索
+            best_offset = None
+            best_window_votes = 0
+            for off in offset_counts:
+                w_votes = (
+                    offset_counts.get(off - 1, 0)
+                    + offset_counts[off]
+                    + offset_counts.get(off + 1, 0)
+                )
+                if w_votes > best_window_votes:
+                    best_window_votes = w_votes
+                    best_offset = off
+
+            if best_offset is None or best_window_votes < min_votes_required:
+                continue
+
+            parent = items[p_idx]
+            coverage, avg_sim, matched_frames, valid_frames = _verify_containment_alignment(
+                parent["hashes"],
+                c_hashes,
+                best_offset,
+                max_frame_dist=max_verify_dist,
+            )
+
+            if (
+                matched_frames >= 3
+                and coverage >= min_coverage
+                and avg_sim >= min_similarity
+            ):
+                start_sec = round(max(0.0, best_offset * c_interval), 1)
+                end_sec = round(min(parent["duration"], start_sec + c_dur), 1)
+
+                parent_tags = read_nfo_tags(parent["full_path"])
+                child_tags = read_nfo_tags(child["full_path"])
+
+                pair_id = f"{parent['rel_path']}>>{child['rel_path']}"
+                pairs.append({
+                    "pair_id": pair_id,
+                    "coverage": round(coverage * 100.0, 1),
+                    "similarity": round(avg_sim * 100.0, 1),
+                    "matched_frames": matched_frames,
+                    "valid_child_frames": valid_frames,
+                    "match_start_sec": start_sec,
+                    "match_end_sec": end_sec,
+                    "parent": {
+                        "rel_path": parent["rel_path"],
+                        "full_path": parent["full_path"],
+                        "filename": parent["filename"],
+                        "library": parent["library"],
+                        "file_size": parent["file_size"],
+                        "mtime": parent["mtime"],
+                        "duration": parent["duration"],
+                        "width": parent["width"],
+                        "height": parent["height"],
+                        "is_favorite": parent["filename"] in favorite_filenames,
+                        "tags": parent_tags,
+                        "tag_count": len(parent_tags),
+                    },
+                    "child": {
+                        "rel_path": child["rel_path"],
+                        "full_path": child["full_path"],
+                        "filename": child["filename"],
+                        "library": child["library"],
+                        "file_size": child["file_size"],
+                        "mtime": child["mtime"],
+                        "duration": child["duration"],
+                        "width": child["width"],
+                        "height": child["height"],
+                        "is_favorite": child["filename"] in favorite_filenames,
+                        "tags": child_tags,
+                        "tag_count": len(child_tags),
+                    },
+                })
+
+    # カバー率 → 一致度 → 子動画のファイルサイズが大きい順にソート
+    pairs.sort(
+        key=lambda p: (p["coverage"], p["similarity"], p["child"]["file_size"]),
+        reverse=True,
+    )
+    return pairs
