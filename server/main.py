@@ -428,6 +428,13 @@ try:
         remove_cached_video_hash,
         normalize_rel_path,
     )
+    from server.containment_detector import (
+        init_containment_db,
+        scan_and_cache_timelines,
+        find_containment_pairs,
+        get_cached_timeline_count,
+        remove_cached_timeline_hash,
+    )
 except ImportError:
     from duplicate_detector import (
         init_duplicates_db,
@@ -439,8 +446,16 @@ except ImportError:
         remove_cached_video_hash,
         normalize_rel_path,
     )
+    from containment_detector import (
+        init_containment_db,
+        scan_and_cache_timelines,
+        find_containment_pairs,
+        get_cached_timeline_count,
+        remove_cached_timeline_hash,
+    )
 
 init_duplicates_db(DUPLICATES_DB_PATH)
+init_containment_db(DUPLICATES_DB_PATH)
 
 duplicate_scan_state = {
     "is_scanning": False,
@@ -693,6 +708,7 @@ async def resolve_duplicate(request: DuplicateResolveRequest):
 
         # 4. キャッシュDBから削除した動画のハッシュレコードを除去
         remove_cached_video_hash(trash_rel, DUPLICATES_DB_PATH)
+        remove_cached_timeline_hash(trash_rel, DUPLICATES_DB_PATH)
     except HTTPException:
         raise
     except Exception as e:
@@ -792,6 +808,7 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
 
                 # 4. キャッシュから除去
                 remove_cached_video_hash(norm_trash_rel, DUPLICATES_DB_PATH)
+                remove_cached_timeline_hash(norm_trash_rel, DUPLICATES_DB_PATH)
                 trashed_rel_paths.append(norm_trash_rel)
                 group_trashed_any = True
             except Exception as e:
@@ -814,6 +831,121 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
         "merged_tags_count": merged_tags_total,
         "failed": failed_items,
     }
+
+
+# --- 内包型（切り抜き）重複動画検出 API ---
+containment_scan_state = {
+    "is_scanning": False,
+    "current": 0,
+    "total": 0,
+    "target_library": None,
+    "last_result": None,
+    "error": None,
+}
+
+
+def _run_containment_scan_task(target_dir: str, target_library: str | None, force: bool):
+    containment_scan_state["is_scanning"] = True
+    containment_scan_state["current"] = 0
+    containment_scan_state["total"] = 0
+    containment_scan_state["target_library"] = target_library
+    containment_scan_state["error"] = None
+
+    def _on_progress(current: int, total: int):
+        containment_scan_state["current"] = current
+        containment_scan_state["total"] = total
+
+    try:
+        result = scan_and_cache_timelines(
+            target_dir=target_dir,
+            db_path=DUPLICATES_DB_PATH,
+            force=force,
+            max_workers=4,
+            show_progress=False,
+            progress_callback=_on_progress,
+        )
+        containment_scan_state["last_result"] = result
+    except Exception as e:
+        logger.error(f"内包重複スキャン中にエラーが発生しました: {e}")
+        containment_scan_state["error"] = str(e)
+    finally:
+        containment_scan_state["is_scanning"] = False
+
+
+@app.get("/api/duplicates/containment")
+async def get_containment_duplicates(
+    library: str | None = None,
+    min_coverage: float = 0.75,
+    min_similarity: float = 0.88,
+):
+    target_lib = library.strip() if library and library.strip() else None
+    pairs = find_containment_pairs(
+        db_path=DUPLICATES_DB_PATH,
+        favorites_db_path=DB_PATH,
+        target_library=target_lib,
+        min_coverage=min_coverage,
+        min_similarity=min_similarity,
+    )
+    cached_count = get_cached_timeline_count(DUPLICATES_DB_PATH)
+    return {
+        "status": "success",
+        "total_pairs": len(pairs),
+        "cached_count": cached_count,
+        "scan_status": containment_scan_state,
+        "pairs": pairs,
+    }
+
+
+@app.post("/api/duplicates/containment/scan")
+async def scan_containment_duplicates(request: DuplicateScanRequest, background_tasks: BackgroundTasks):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    if containment_scan_state["is_scanning"]:
+        return {
+            "status": "already_running",
+            "message": "現在内包スキャンを実行中です",
+            "scan_status": containment_scan_state,
+        }
+
+    target_dir = MEDIA_DIR
+    target_library = None
+
+    if request.library and request.library.strip():
+        lib_name = request.library.strip()
+        if (
+            "/" in lib_name
+            or "\\" in lib_name
+            or lib_name in (".", "..")
+            or lib_name.lower() == "trash"
+        ):
+            raise HTTPException(status_code=400, detail="ライブラリ名が不正です")
+
+        candidate_dir = os.path.normpath(os.path.join(MEDIA_DIR, lib_name))
+        if not os.path.isdir(candidate_dir):
+            raise HTTPException(status_code=404, detail="指定されたライブラリが存在しません")
+        target_dir = candidate_dir
+        target_library = lib_name
+
+    if request.run_async:
+        containment_scan_state["is_scanning"] = True
+        containment_scan_state["current"] = 0
+        containment_scan_state["total"] = 0
+        containment_scan_state["target_library"] = target_library
+        containment_scan_state["error"] = None
+        background_tasks.add_task(_run_containment_scan_task, target_dir, target_library, request.force)
+        return {
+            "status": "started",
+            "message": "内包型重複動画のスキャンをバックグラウンドで開始しました",
+            "scan_status": containment_scan_state,
+        }
+    else:
+        _run_containment_scan_task(target_dir, target_library, request.force)
+        return {
+            "status": "completed",
+            "message": "内包型重複動画のスキャンが完了しました",
+            "scan_status": containment_scan_state,
+        }
 
 
 # --- システムステータス API (クッキー有効期限 & ゴミ箱統計) ---

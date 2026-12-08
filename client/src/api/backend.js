@@ -183,6 +183,57 @@ export const resolveDuplicatesBatch = async ({ items, mergeMetadata = true }) =>
   return response.json();
 };
 
+export const getContainmentDuplicates = async ({
+  library = null,
+  minCoverage = 0.75,
+  minSimilarity = 0.88,
+} = {}) => {
+  const url = new URL(`${BACKEND_URL}/api/duplicates/containment`);
+  if (library) {
+    url.searchParams.append('library', library);
+  }
+  if (minCoverage) {
+    url.searchParams.append('min_coverage', String(minCoverage));
+  }
+  if (minSimilarity) {
+    url.searchParams.append('min_similarity', String(minSimilarity));
+  }
+
+  const response = await fetch(url.toString());
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '内包型重複動画一覧の取得に失敗しました');
+  }
+
+  return response.json();
+};
+
+export const scanContainmentDuplicates = async ({
+  library = null,
+  force = false,
+  runAsync = true,
+} = {}) => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/containment/scan`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      api_key: BACKEND_API_KEY,
+      library,
+      force,
+      run_async: runAsync,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '内包型重複スキャンの開始に失敗しました');
+  }
+
+  return response.json();
+};
+
 export const getSystemStatus = async () => {
   const response = await fetch(`${BACKEND_URL}/api/system/status`);
   if (!response.ok) {
