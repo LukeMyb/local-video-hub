@@ -870,6 +870,7 @@ def _run_containment_scan_task(target_dir: str, target_library: str | None, forc
         containment_scan_state["current"] = current
         containment_scan_state["total"] = total
 
+    result = None
     try:
         result = scan_and_cache_timelines(
             target_dir=target_dir,
@@ -879,17 +880,25 @@ def _run_containment_scan_task(target_dir: str, target_library: str | None, forc
             show_progress=False,
             progress_callback=_on_progress,
         )
-        containment_scan_state["phase"] = "matching"
-        matched_pairs = rebuild_containment_pairs_cache(
-            db_path=DUPLICATES_DB_PATH,
-            favorites_db_path=DB_PATH,
-        )
-        result["matched_pairs"] = matched_pairs
-        containment_scan_state["last_result"] = result
     except Exception as e:
         logger.error(f"内包重複スキャン中にエラーが発生しました: {e}")
         containment_scan_state["error"] = str(e)
     finally:
+        # 途中終了・エラー時も含め、新規抽出が1件以上あればそこまでの結果でペアキャッシュを更新する
+        if result is not None or containment_scan_state["current"] > 0:
+            try:
+                containment_scan_state["phase"] = "matching"
+                matched_pairs = rebuild_containment_pairs_cache(
+                    db_path=DUPLICATES_DB_PATH,
+                    favorites_db_path=DB_PATH,
+                )
+                if result is not None:
+                    result["matched_pairs"] = matched_pairs
+                    containment_scan_state["last_result"] = result
+            except Exception as match_e:
+                logger.error(f"内包ペアキャッシュ更新中にエラーが発生しました: {match_e}")
+                if not containment_scan_state["error"]:
+                    containment_scan_state["error"] = str(match_e)
         containment_scan_state["is_scanning"] = False
         containment_scan_state["phase"] = None
 

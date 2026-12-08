@@ -237,45 +237,46 @@ def scan_and_cache_videos(
             dynamic_ncols=True,
         )
         done_so_far = 0
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_path = {
-                executor.submit(extract_video_signature, vp): vp for vp in to_process
-            }
-            for future in as_completed(future_to_path):
-                try:
-                    sig = future.result()
-                    if sig is not None:
-                        batch_rows.append((
-                            sig["rel_path"],
-                            sig["filename"],
-                            sig["library"],
-                            sig["file_size"],
-                            sig["mtime"],
-                            sig["duration"],
-                            sig["width"],
-                            sig["height"],
-                            sig["fps"],
-                            sig["frame_hashes"],
-                        ))
-                        processed_count += 1
-                    else:
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers) as executor:
+                future_to_path = {
+                    executor.submit(extract_video_signature, vp): vp for vp in to_process
+                }
+                for future in as_completed(future_to_path):
+                    try:
+                        sig = future.result()
+                        if sig is not None:
+                            batch_rows.append((
+                                sig["rel_path"],
+                                sig["filename"],
+                                sig["library"],
+                                sig["file_size"],
+                                sig["mtime"],
+                                sig["duration"],
+                                sig["width"],
+                                sig["height"],
+                                sig["fps"],
+                                sig["frame_hashes"],
+                            ))
+                            processed_count += 1
+                        else:
+                            error_count += 1
+                    except Exception:
                         error_count += 1
-                except Exception:
-                    error_count += 1
 
-                done_so_far += 1
-                pbar.update(1)
-                if progress_callback:
-                    progress_callback(done_so_far, total_to_process)
+                    done_so_far += 1
+                    pbar.update(1)
+                    if progress_callback:
+                        progress_callback(done_so_far, total_to_process)
 
-                if len(batch_rows) >= 100:
-                    _save_hash_batch(db_path, batch_rows)
-                    batch_rows.clear()
-        pbar.close()
-
-    if batch_rows:
-        _save_hash_batch(db_path, batch_rows)
-        batch_rows.clear()
+                    if len(batch_rows) >= 20:
+                        _save_hash_batch(db_path, batch_rows)
+                        batch_rows.clear()
+        finally:
+            pbar.close()
+            if batch_rows:
+                _save_hash_batch(db_path, batch_rows)
+                batch_rows.clear()
 
     return {
         "total_files": len(video_files),
