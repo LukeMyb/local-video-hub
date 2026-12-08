@@ -16,6 +16,8 @@ try:
         FAVORITES_DB_PATH,
         normalize_rel_path,
         collect_video_files,
+        collect_video_files_with_meta,
+        _format_sqlite_utc_timestamp,
         read_nfo_tags,
     )
 except ImportError:
@@ -26,6 +28,8 @@ except ImportError:
         FAVORITES_DB_PATH,
         normalize_rel_path,
         collect_video_files,
+        collect_video_files_with_meta,
+        _format_sqlite_utc_timestamp,
         read_nfo_tags,
     )
 
@@ -83,6 +87,107 @@ def get_cached_timeline_count(db_path: str = DUPLICATES_DB_PATH) -> int:
         cursor.execute("SELECT COUNT(*) FROM video_timeline_hashes")
         row = cursor.fetchone()
         return row[0] if row else 0
+
+
+def get_containment_cache_stats(
+    video_entries: list[dict] | None = None,
+    target_dir: str = MEDIA_DIR,
+    db_path: str = DUPLICATES_DB_PATH,
+    interval_sec: float = DEFAULT_INTERVAL_SEC,
+) -> dict:
+    """
+    内包型重複検出(video_timeline_hashes)のキャッシュ化状況をスキャンなしで集計する。
+    全体およびライブラリ別のキャッシュ済み・未キャッシュ・更新要・DB孤立件数とペアキャッシュ情報を返す。
+    """
+    init_containment_db(db_path)
+    if video_entries is None:
+        video_entries = collect_video_files_with_meta(target_dir)
+
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT rel_path, file_size, mtime, interval_sec FROM video_timeline_hashes"
+        )
+        cached_map = {
+            row[0]: (row[1], row[2], row[3]) for row in cursor.fetchall()
+        }
+        cursor.execute("SELECT MAX(updated_at) FROM video_timeline_hashes")
+        last_updated_row = cursor.fetchone()
+        last_updated_at = _format_sqlite_utc_timestamp(
+            last_updated_row[0] if last_updated_row else None
+        )
+        cursor.execute("SELECT COUNT(*), MAX(updated_at) FROM containment_pairs")
+        pairs_row = cursor.fetchone()
+        pairs_count = pairs_row[0] if pairs_row else 0
+        pairs_updated_at = _format_sqlite_utc_timestamp(
+            pairs_row[1] if pairs_row else None
+        )
+
+    current_rel_paths = set()
+    lib_stats: dict[str, dict] = {}
+    cached_count = 0
+    outdated_count = 0
+    uncached_count = 0
+
+    for entry in video_entries:
+        rel_path = entry["rel_path"]
+        lib = entry["library"]
+        current_rel_paths.add(rel_path)
+
+        if lib not in lib_stats:
+            lib_stats[lib] = {
+                "library": lib,
+                "total_files": 0,
+                "cached_count": 0,
+                "outdated_count": 0,
+                "uncached_count": 0,
+            }
+        ls = lib_stats[lib]
+        ls["total_files"] += 1
+
+        if rel_path in cached_map:
+            c_size, c_mtime, c_interval = cached_map[rel_path]
+            if (
+                c_size == entry["file_size"]
+                and abs(c_mtime - entry["mtime"]) < 1e-3
+                and abs(c_interval - interval_sec) < 1e-6
+            ):
+                cached_count += 1
+                ls["cached_count"] += 1
+            else:
+                outdated_count += 1
+                ls["outdated_count"] += 1
+        else:
+            uncached_count += 1
+            ls["uncached_count"] += 1
+
+    total_files = len(video_entries)
+    pending_count = uncached_count + outdated_count
+    stale_db_count = len(set(cached_map.keys()) - current_rel_paths)
+    coverage_percent = round((cached_count / total_files) * 100.0, 1) if total_files > 0 else 0.0
+
+    by_library = []
+    for lib_name in sorted(lib_stats.keys(), key=lambda s: s.lower()):
+        ls = lib_stats[lib_name]
+        t = ls["total_files"]
+        c = ls["cached_count"]
+        ls["pending_count"] = ls["uncached_count"] + ls["outdated_count"]
+        ls["coverage_percent"] = round((c / t) * 100.0, 1) if t > 0 else 0.0
+        by_library.append(ls)
+
+    return {
+        "total_files": total_files,
+        "cached_count": cached_count,
+        "uncached_count": uncached_count,
+        "outdated_count": outdated_count,
+        "pending_count": pending_count,
+        "stale_db_count": stale_db_count,
+        "coverage_percent": coverage_percent,
+        "last_updated_at": last_updated_at,
+        "pairs_count": pairs_count,
+        "pairs_updated_at": pairs_updated_at,
+        "by_library": by_library,
+    }
 
 
 def remove_cached_timeline_hash(rel_path: str, db_path: str = DUPLICATES_DB_PATH):

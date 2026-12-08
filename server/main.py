@@ -423,6 +423,8 @@ try:
         scan_and_cache_videos,
         find_duplicate_groups,
         get_cached_video_count,
+        collect_video_files_with_meta,
+        get_exact_cache_stats,
         read_nfo_tags,
         merge_nfo_tags,
         remove_cached_video_hash,
@@ -433,6 +435,7 @@ try:
         scan_and_cache_timelines,
         find_containment_pairs,
         get_cached_timeline_count,
+        get_containment_cache_stats,
         remove_cached_timeline_hash,
         rebuild_containment_pairs_cache,
         get_cached_containment_pairs,
@@ -443,6 +446,8 @@ except ImportError:
         scan_and_cache_videos,
         find_duplicate_groups,
         get_cached_video_count,
+        collect_video_files_with_meta,
+        get_exact_cache_stats,
         read_nfo_tags,
         merge_nfo_tags,
         remove_cached_video_hash,
@@ -453,6 +458,7 @@ except ImportError:
         scan_and_cache_timelines,
         find_containment_pairs,
         get_cached_timeline_count,
+        get_containment_cache_stats,
         remove_cached_timeline_hash,
         rebuild_containment_pairs_cache,
         get_cached_containment_pairs,
@@ -572,6 +578,25 @@ def get_duplicate_scan_status():
         "status": "success",
         "exact_scan_status": duplicate_scan_state,
         "containment_scan_status": containment_scan_state,
+    }
+
+
+@app.get("/api/duplicates/cache-status")
+def get_duplicate_cache_status():
+    video_entries = collect_video_files_with_meta(MEDIA_DIR)
+    exact_stats = get_exact_cache_stats(
+        video_entries=video_entries,
+        db_path=DUPLICATES_DB_PATH,
+    )
+    containment_stats = get_containment_cache_stats(
+        video_entries=video_entries,
+        db_path=DUPLICATES_DB_PATH,
+    )
+    return {
+        "status": "success",
+        "total_files": len(video_entries),
+        "exact": exact_stats,
+        "containment": containment_stats,
     }
 
 

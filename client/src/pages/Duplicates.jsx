@@ -14,6 +14,11 @@ import {
   Trash2,
   Copy,
   Scissors,
+  Database,
+  ChevronDown,
+  ChevronUp,
+  CheckCircle2,
+  Clock,
 } from 'lucide-react';
 import {
   getDuplicates,
@@ -21,6 +26,7 @@ import {
   getContainmentDuplicates,
   scanContainmentDuplicates,
   getDuplicateScanStatus,
+  getDuplicateCacheStatus,
   getBackendVideoStreamUrl,
   resolveDuplicate,
   resolveDuplicatesBatch,
@@ -61,6 +67,18 @@ function formatFinishClock(unixSec) {
   const hh = String(d.getHours()).padStart(2, '0');
   const mm = String(d.getMinutes()).padStart(2, '0');
   return `${hh}:${mm}`;
+}
+
+function formatLastUpdated(isoString) {
+  if (!isoString) return null;
+  const d = new Date(isoString);
+  if (Number.isNaN(d.getTime())) return null;
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${yyyy}/${mm}/${dd} ${hh}:${mi}`;
 }
 
 function DuplicateGroupCard({
@@ -405,6 +423,9 @@ export default function Duplicates() {
   const [containmentPairs, setContainmentPairs] = useState([]);
   const [containmentCachedCount, setContainmentCachedCount] = useState(0);
   const [containmentScanStatus, setContainmentScanStatus] = useState(null);
+  const [cacheStatus, setCacheStatus] = useState(null);
+  const [isCacheStatusLoading, setIsCacheStatusLoading] = useState(false);
+  const [isCacheBreakdownOpen, setIsCacheBreakdownOpen] = useState(false);
   const [libraries, setLibraries] = useState([]);
   const [selectedLibrary, setSelectedLibrary] = useState('');
   const [exactLoading, setExactLoading] = useState(true);
@@ -535,20 +556,44 @@ export default function Duplicates() {
     [selectedLibrary]
   );
 
+  const fetchCacheStatus = useCallback(async () => {
+    setIsCacheStatusLoading(true);
+    try {
+      const data = await getDuplicateCacheStatus();
+      setCacheStatus(data);
+    } catch (err) {
+      console.error('Failed to fetch duplicate cache status:', err);
+    } finally {
+      setIsCacheStatusLoading(false);
+    }
+  }, []);
+
   const fetchDuplicateData = useCallback(
     async (showSpinner = false) => {
       await Promise.all([
         fetchExactData(showSpinner),
         fetchContainmentData(showSpinner),
+        fetchCacheStatus(),
       ]);
     },
-    [fetchExactData, fetchContainmentData]
+    [fetchExactData, fetchContainmentData, fetchCacheStatus]
   );
 
-  // 初回マウント時にライブラリ一覧とJellyfin全動画リストを取得
+  // 初回マウント時にライブラリ一覧・Jellyfin全動画リスト・キャッシュ状況を取得
   useEffect(() => {
+    let cancelled = false;
+
+    getDuplicateCacheStatus()
+      .then((data) => {
+        if (!cancelled) {
+          setCacheStatus(data);
+        }
+      })
+      .catch((err) => console.error('Failed to fetch duplicate cache status:', err));
+
     getLibraries()
       .then((data) => {
+        if (cancelled) return;
         const libs = (data.Items || []).filter(
           (lib) => (lib.Name || '').toLowerCase() !== 'trash'
         );
@@ -562,14 +607,18 @@ export default function Duplicates() {
       })
       .catch((err) => console.error('Failed to fetch libraries:', err))
       .finally(() => {
-        setIsLibraryReady(true);
+        if (!cancelled) setIsLibraryReady(true);
       });
 
     getVideos()
       .then((data) => {
-        setJellyfinItems(data.Items || []);
+        if (!cancelled) setJellyfinItems(data.Items || []);
       })
       .catch((err) => console.error('Failed to fetch videos for thumbnail map:', err));
+
+    return () => {
+      cancelled = true;
+    };
   }, [homeLibraryId]);
 
   // 選択ライブラリ変更時に「同一動画」と「切り抜き・内包」を独立して並列取得（遅い方に引きずられない）
@@ -631,16 +680,25 @@ export default function Duplicates() {
 
         if (isExactScanning && !nextExact?.is_scanning) {
           fetchExactData(false);
+          fetchCacheStatus();
         }
         if (isContainmentScanning && !nextContainment?.is_scanning) {
           fetchContainmentData(false);
+          fetchCacheStatus();
         }
       } catch (err) {
         console.error('Failed to poll scan status:', err);
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [isAnyScanning, isExactScanning, isContainmentScanning, fetchExactData, fetchContainmentData]);
+  }, [
+    isAnyScanning,
+    isExactScanning,
+    isContainmentScanning,
+    fetchExactData,
+    fetchContainmentData,
+    fetchCacheStatus,
+  ]);
 
   const handleStartScan = async () => {
     try {
@@ -742,6 +800,43 @@ export default function Duplicates() {
     isScanning && activeScanStatus?.total > 0
       ? Math.round((activeScanStatus.current / activeScanStatus.total) * 100)
       : 0;
+
+  const activeModeCache = activeTab === 'containment' ? cacheStatus?.containment : cacheStatus?.exact;
+  const otherModeCache = activeTab === 'containment' ? cacheStatus?.exact : cacheStatus?.containment;
+
+  const scopedCacheStats = useMemo(() => {
+    if (!activeModeCache) return null;
+    if (!selectedLibrary) {
+      return activeModeCache;
+    }
+    const matched = (activeModeCache.by_library || []).find(
+      (item) => item.library.toLowerCase() === selectedLibrary.toLowerCase()
+    );
+    if (matched) {
+      return {
+        ...matched,
+        stale_db_count: 0,
+        last_updated_at: activeModeCache.last_updated_at,
+      };
+    }
+    return {
+      library: selectedLibrary,
+      total_files: 0,
+      cached_count: 0,
+      uncached_count: 0,
+      outdated_count: 0,
+      pending_count: 0,
+      stale_db_count: 0,
+      coverage_percent: 0,
+      last_updated_at: activeModeCache.last_updated_at,
+    };
+  }, [activeModeCache, selectedLibrary]);
+
+  const handleSelectLibrary = useCallback((libName) => {
+    setExactLoading(true);
+    setContainmentLoading(true);
+    setSelectedLibrary(libName);
+  }, []);
 
   const exactMatchGroups = useMemo(
     () => groups.filter((g) => g.similarity >= 100.0 && g.videos.length >= 2),
@@ -850,16 +945,42 @@ export default function Duplicates() {
                         {containmentPairs.length}
                       </span>{' '}
                       ペア
-                      <span className="mx-1.5 text-zinc-600">|</span>
-                      キャッシュ済:{' '}
-                      <span className="text-zinc-300">{containmentCachedCount}</span> 本
                     </>
                   ) : (
                     <>
                       検出: <span className="text-zinc-100 font-semibold">{groups.length}</span>{' '}
                       グループ
-                      <span className="mx-1.5 text-zinc-600">|</span>
-                      キャッシュ済: <span className="text-zinc-300">{cachedCount}</span> 本
+                    </>
+                  )}
+                  <span className="mx-1.5 text-zinc-600">|</span>
+                  {scopedCacheStats ? (
+                    <>
+                      キャッシュ:{' '}
+                      <span className="text-zinc-200 font-mono">
+                        {scopedCacheStats.cached_count.toLocaleString()} /{' '}
+                        {scopedCacheStats.total_files.toLocaleString()}
+                      </span>{' '}
+                      本{' '}
+                      <span
+                        className={`font-mono font-semibold ${
+                          scopedCacheStats.total_files > 0 && scopedCacheStats.pending_count === 0
+                            ? 'text-emerald-400'
+                            : 'text-amber-300'
+                        }`}
+                      >
+                        ({scopedCacheStats.coverage_percent.toFixed(1)}%)
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      キャッシュ済:{' '}
+                      <span className="text-zinc-300">
+                        {(activeTab === 'containment'
+                          ? containmentCachedCount
+                          : cachedCount
+                        ).toLocaleString()}
+                      </span>{' '}
+                      本
                     </>
                   )}
                 </p>
@@ -870,11 +991,7 @@ export default function Duplicates() {
             <div className="flex items-center gap-2 shrink-0">
               <select
                 value={selectedLibrary}
-                onChange={(e) => {
-                  setExactLoading(true);
-                  setContainmentLoading(true);
-                  setSelectedLibrary(e.target.value);
-                }}
+                onChange={(e) => handleSelectLibrary(e.target.value)}
                 className="py-1.5 px-2.5 bg-zinc-800 border border-zinc-700 rounded-md text-xs md:text-sm text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600 max-w-36 md:max-w-52 truncate"
               >
                 <option value="">すべてのライブラリ</option>
@@ -896,12 +1013,21 @@ export default function Duplicates() {
                 }`}
                 title={
                   activeTab === 'containment'
-                    ? '新規・未キャッシュ動画の0.5秒間隔タイムラインハッシュを抽出します'
-                    : '新規・未キャッシュの動画のハッシュを計算します'
+                    ? scopedCacheStats?.pending_count > 0
+                      ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のタイムラインハッシュを抽出します`
+                      : '新規・未キャッシュ動画の0.5秒間隔タイムラインハッシュを抽出します'
+                    : scopedCacheStats?.pending_count > 0
+                      ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のハッシュを計算します`
+                      : '新規・未キャッシュの動画のハッシュを計算します'
                 }
               >
                 <RefreshCw size={15} className={isScanning ? 'animate-spin' : ''} />
                 <span>{isScanning ? 'スキャン中...' : 'スキャン'}</span>
+                {!isScanning && scopedCacheStats && scopedCacheStats.pending_count > 0 && (
+                  <span className="px-1.5 py-0.2 text-[10px] font-mono font-semibold rounded-full bg-amber-400/20 text-amber-200 border border-amber-300/30">
+                    +{scopedCacheStats.pending_count.toLocaleString()}
+                  </span>
+                )}
               </button>
             </div>
           </div>
@@ -1087,6 +1213,264 @@ export default function Duplicates() {
 
       {/* メインリスト領域 */}
       <div className="max-w-6xl w-full mx-auto p-3 md:p-6 flex-1 flex flex-col gap-4">
+        {/* キャッシュ化状況サマリーパネル（スキャンを回さなくてもキャッシュ率とライブラリ別内訳を確認可能） */}
+        {scopedCacheStats && activeModeCache && (() => {
+          const total = scopedCacheStats.total_files || 0;
+          const cached = scopedCacheStats.cached_count || 0;
+          const uncached = scopedCacheStats.uncached_count || 0;
+          const outdated = scopedCacheStats.outdated_count || 0;
+          const pending = scopedCacheStats.pending_count || 0;
+          const staleDb = scopedCacheStats.stale_db_count || 0;
+          const coverage = scopedCacheStats.coverage_percent || 0;
+
+          const cachedBarWidth = total > 0 ? Math.min(100, (cached / total) * 100) : 0;
+          const outdatedBarWidth =
+            total > 0 ? Math.min(100 - cachedBarWidth, (outdated / total) * 100) : 0;
+          const lastUpdatedText = formatLastUpdated(activeModeCache.last_updated_at);
+          const libraryBreakdown = activeModeCache.by_library || [];
+
+          return (
+            <div className="bg-zinc-900/80 border border-zinc-800 rounded-xl p-3 flex flex-col gap-2">
+              {/* 1行目: スコープ・状態バッジ + キャッシュ率・内訳トグル・再集計ボタン */}
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Database size={14} className="text-zinc-400 shrink-0" />
+                  <span className="font-medium text-zinc-200">
+                    {selectedLibrary
+                      ? `「${selectedLibrary}」のキャッシュ状況`
+                      : '全ライブラリのキャッシュ状況'}
+                  </span>
+                  {total === 0 ? (
+                    <span className="px-2 py-0.5 text-[11px] rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700">
+                      対象動画なし
+                    </span>
+                  ) : pending === 0 ? (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                      <CheckCircle2 size={11} />
+                      <span>すべてキャッシュ済</span>
+                    </span>
+                  ) : (
+                    <span
+                      className="px-2 py-0.5 text-[11px] font-medium rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                      title={
+                        outdated > 0
+                          ? `未キャッシュ: ${uncached.toLocaleString()}本 / 更新要: ${outdated.toLocaleString()}本`
+                          : `未キャッシュ: ${uncached.toLocaleString()}本`
+                      }
+                    >
+                      未スキャン {pending.toLocaleString()}本
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-zinc-100 font-semibold">
+                    {coverage.toFixed(1)}%
+                    <span className="text-zinc-400 font-normal ml-1">
+                      ({cached.toLocaleString()} / {total.toLocaleString()}本)
+                    </span>
+                  </span>
+
+                  {libraryBreakdown.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setIsCacheBreakdownOpen((prev) => !prev)}
+                      className="px-2 py-1 text-[11px] text-zinc-300 hover:text-white bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-md transition-colors inline-flex items-center gap-1"
+                    >
+                      <span>ライブラリ別 ({libraryBreakdown.length})</span>
+                      {isCacheBreakdownOpen ? (
+                        <ChevronUp size={12} />
+                      ) : (
+                        <ChevronDown size={12} />
+                      )}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={fetchCacheStatus}
+                    disabled={isCacheStatusLoading}
+                    className="p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded-md transition-colors disabled:opacity-50"
+                    title="キャッシュ状況を再集計"
+                  >
+                    <RefreshCw
+                      size={13}
+                      className={isCacheStatusLoading ? 'animate-spin' : ''}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              {/* 2行目: キャッシュ進捗バー */}
+              <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden flex">
+                {cachedBarWidth > 0 && (
+                  <div
+                    className="h-full bg-emerald-500/80 transition-all duration-300"
+                    style={{ width: `${cachedBarWidth}%` }}
+                    title={`キャッシュ済: ${cached.toLocaleString()}本`}
+                  />
+                )}
+                {outdatedBarWidth > 0 && (
+                  <div
+                    className="h-full bg-amber-500/80 transition-all duration-300"
+                    style={{ width: `${outdatedBarWidth}%` }}
+                    title={`更新要: ${outdated.toLocaleString()}本`}
+                  />
+                )}
+              </div>
+
+              {/* 3行目: 内訳凡例 & 最終更新時刻 & 他モード状況 */}
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-zinc-400">
+                <div className="flex items-center gap-3 flex-wrap">
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-emerald-500/80 inline-block" />
+                    済 {cached.toLocaleString()}
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <span className="w-2 h-2 rounded-full bg-zinc-600 inline-block" />
+                    未 {uncached.toLocaleString()}
+                  </span>
+                  {outdated > 0 && (
+                    <span className="inline-flex items-center gap-1 text-amber-300/90">
+                      <span className="w-2 h-2 rounded-full bg-amber-500/80 inline-block" />
+                      更新要 {outdated.toLocaleString()}
+                    </span>
+                  )}
+                  {!selectedLibrary && staleDb > 0 && (
+                    <span
+                      className="text-zinc-500"
+                      title="削除・移動済みファイルの古いキャッシュレコード。次回全体スキャン時に自動で削除されます"
+                    >
+                      (古いレコード {staleDb.toLocaleString()}件)
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-3 flex-wrap">
+                  {otherModeCache && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setActiveTab(activeTab === 'containment' ? 'exact' : 'containment')
+                      }
+                      className="text-zinc-400 hover:text-zinc-200 transition-colors"
+                      title="クリックしてタブを切り替え"
+                    >
+                      {activeTab === 'containment' ? '同一動画' : '切り抜き・内包'}:{' '}
+                      <span className="font-mono text-zinc-300">
+                        {otherModeCache.coverage_percent.toFixed(1)}%
+                      </span>
+                    </button>
+                  )}
+                  {lastUpdatedText && (
+                    <span className="inline-flex items-center gap-1 text-zinc-500 font-mono">
+                      <Clock size={11} />
+                      <span>最終更新 {lastUpdatedText}</span>
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              {/* 展開時: ライブラリ別キャッシュ内訳 */}
+              {isCacheBreakdownOpen && libraryBreakdown.length > 0 && (
+                <div className="border-t border-zinc-800 pt-2.5 mt-0.5 flex flex-col gap-2">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>ライブラリをクリックすると絞り込めます</span>
+                    {selectedLibrary && (
+                      <button
+                        type="button"
+                        onClick={() => handleSelectLibrary('')}
+                        className="text-blue-400 hover:text-blue-300 transition-colors"
+                      >
+                        すべてのライブラリを表示
+                      </button>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {libraryBreakdown.map((lib) => {
+                      const isSelected =
+                        selectedLibrary &&
+                        selectedLibrary.toLowerCase() === lib.library.toLowerCase();
+                      const libCachedWidth =
+                        lib.total_files > 0
+                          ? Math.min(100, (lib.cached_count / lib.total_files) * 100)
+                          : 0;
+                      const libOutdatedWidth =
+                        lib.total_files > 0
+                          ? Math.min(
+                              100 - libCachedWidth,
+                              (lib.outdated_count / lib.total_files) * 100
+                            )
+                          : 0;
+
+                      return (
+                        <button
+                          key={lib.library || '__root__'}
+                          type="button"
+                          onClick={() => {
+                            if (lib.library) {
+                              handleSelectLibrary(isSelected ? '' : lib.library);
+                            }
+                          }}
+                          disabled={!lib.library}
+                          className={`text-left p-2 rounded-lg border transition-colors flex flex-col gap-1.5 ${
+                            isSelected
+                              ? 'bg-blue-950/30 border-blue-500/60'
+                              : 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 hover:bg-zinc-800/40'
+                          } ${!lib.library ? 'cursor-default opacity-80' : 'cursor-pointer'}`}
+                        >
+                          <div className="flex items-center justify-between gap-2 text-xs">
+                            <span className="font-medium text-zinc-200 truncate flex items-center gap-1.5">
+                              <Folder size={12} className="text-blue-400 shrink-0" />
+                              <span className="truncate">
+                                {lib.library || '(ルート直下)'}
+                              </span>
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] font-semibold shrink-0 ${
+                                lib.pending_count === 0 ? 'text-emerald-400' : 'text-amber-300'
+                              }`}
+                            >
+                              {lib.coverage_percent.toFixed(1)}%
+                            </span>
+                          </div>
+                          <div className="w-full h-1 bg-zinc-800 rounded-full overflow-hidden flex">
+                            {libCachedWidth > 0 && (
+                              <div
+                                className="h-full bg-emerald-500/80"
+                                style={{ width: `${libCachedWidth}%` }}
+                              />
+                            )}
+                            {libOutdatedWidth > 0 && (
+                              <div
+                                className="h-full bg-amber-500/80"
+                                style={{ width: `${libOutdatedWidth}%` }}
+                              />
+                            )}
+                          </div>
+                          <div className="flex items-center justify-between text-[11px] text-zinc-400 font-mono">
+                            <span>
+                              {lib.cached_count.toLocaleString()} /{' '}
+                              {lib.total_files.toLocaleString()}本
+                            </span>
+                            {lib.pending_count > 0 ? (
+                              <span className="text-amber-300/90">
+                                未 {lib.pending_count.toLocaleString()}本
+                              </span>
+                            ) : (
+                              <span className="text-emerald-400/80">完了</span>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
         {error && (
           <div className="p-4 bg-red-950/50 border border-red-800/80 rounded-lg text-sm text-red-200">
             {error}
@@ -1105,7 +1489,11 @@ export default function Duplicates() {
                 切り抜き・内包の重複ペアは見つかりませんでした
               </div>
               <p className="text-xs text-zinc-500 max-w-md">
-                まだタイムラインスキャンしていないライブラリがある場合は、右上の「スキャン」ボタンを押すと0.5秒間隔のハッシュ抽出と内包検出が行われます。
+                {scopedCacheStats && scopedCacheStats.pending_count > 0
+                  ? `未スキャンの動画が ${scopedCacheStats.pending_count.toLocaleString()} 本あります。右上の「スキャン」ボタンを押すと0.5秒間隔のハッシュ抽出と内包検出が行われます。`
+                  : scopedCacheStats && scopedCacheStats.total_files > 0
+                    ? `対象動画（${scopedCacheStats.total_files.toLocaleString()} 本）はすべてタイムラインキャッシュ済みです。`
+                    : 'まだタイムラインスキャンしていないライブラリがある場合は、右上の「スキャン」ボタンを押すと0.5秒間隔のハッシュ抽出と内包検出が行われます。'}
               </p>
             </div>
           ) : (
@@ -1139,7 +1527,11 @@ export default function Duplicates() {
               重複している動画は見つかりませんでした
             </div>
             <p className="text-xs text-zinc-500 max-w-md">
-              まだスキャンしていないライブラリがある場合は、右上の「スキャン」ボタンを押すとハッシュ計算と重複検出が行われます。
+              {scopedCacheStats && scopedCacheStats.pending_count > 0
+                ? `未スキャンの動画が ${scopedCacheStats.pending_count.toLocaleString()} 本あります。右上の「スキャン」ボタンを押すとハッシュ計算と重複検出が行われます。`
+                : scopedCacheStats && scopedCacheStats.total_files > 0
+                  ? `対象動画（${scopedCacheStats.total_files.toLocaleString()} 本）はすべてキャッシュ済みです。`
+                  : 'まだスキャンしていないライブラリがある場合は、右上の「スキャン」ボタンを押すとハッシュ計算と重複検出が行われます。'}
             </p>
           </div>
         ) : (
