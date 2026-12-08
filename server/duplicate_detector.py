@@ -221,12 +221,23 @@ def scan_and_cache_videos(
             removed_count = len(stale_paths)
 
     processed_count = 0
+    saved_in_run = 0
     error_count = 0
     batch_rows = []
     total_to_process = len(to_process)
+    total_files = len(video_files)
 
-    if progress_callback:
-        progress_callback(0, total_to_process)
+    def _emit_progress(done_count: int):
+        if progress_callback:
+            progress_callback({
+                "current": done_count,
+                "total": total_to_process,
+                "total_files": total_files,
+                "skipped_cached": skipped_count,
+                "saved_count": saved_in_run,
+            })
+
+    _emit_progress(0)
 
     if to_process:
         pbar = tqdm(
@@ -266,17 +277,20 @@ def scan_and_cache_videos(
 
                     done_so_far += 1
                     pbar.update(1)
-                    if progress_callback:
-                        progress_callback(done_so_far, total_to_process)
 
                     if len(batch_rows) >= 20:
                         _save_hash_batch(db_path, batch_rows)
+                        saved_in_run += len(batch_rows)
                         batch_rows.clear()
+
+                    _emit_progress(done_so_far)
         finally:
             pbar.close()
             if batch_rows:
                 _save_hash_batch(db_path, batch_rows)
+                saved_in_run += len(batch_rows)
                 batch_rows.clear()
+                _emit_progress(done_so_far)
 
     return {
         "total_files": len(video_files),

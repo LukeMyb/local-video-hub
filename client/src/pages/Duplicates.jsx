@@ -43,6 +43,26 @@ function formatFileSize(bytes) {
   return `${mb.toFixed(2)} MB`;
 }
 
+function formatEtaDuration(seconds) {
+  if (seconds === null || seconds === undefined || Number.isNaN(seconds)) return null;
+  const sec = Math.max(0, Math.round(seconds));
+  if (sec < 60) return `約${sec}秒`;
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  if (h > 0) return `約${h}時間${m}分`;
+  return m >= 10 ? `約${m}分` : `約${m}分${s}秒`;
+}
+
+function formatFinishClock(unixSec) {
+  if (!unixSec) return null;
+  const d = new Date(unixSec * 1000);
+  if (Number.isNaN(d.getTime())) return null;
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm}`;
+}
+
 function DuplicateGroupCard({
   group,
   groupIndex,
@@ -920,39 +940,121 @@ export default function Duplicates() {
             </button>
           </div>
 
-          {/* スキャン進捗バー */}
-          {isScanning && (
-            <div className="bg-zinc-800/80 border border-zinc-700 rounded-lg p-2.5 flex flex-col gap-1.5">
-              <div className="flex items-center justify-between text-xs text-zinc-300">
-                <span>
-                  {activeTab === 'containment' ? '[切り抜き・内包] ' : ''}
-                  {activeScanStatus.phase === 'matching'
-                    ? '内包ペアを照合・キャッシュ更新中...'
-                    : activeScanStatus.target_library
-                      ? `「${activeScanStatus.target_library}」をスキャン中...`
-                      : '全ライブラリをスキャン中...'}
-                </span>
-                <span className="font-mono">
-                  {activeScanStatus.phase === 'matching'
-                    ? '照合中'
-                    : `${activeScanStatus.current} / ${activeScanStatus.total} 件 (${scanProgressPercent}%)`}
-                </span>
+          {/* スキャン進捗バー（全体像・キャッシュ状況・推定残り時間/完了時刻） */}
+          {isScanning && (() => {
+            const totalFiles = activeScanStatus.total_files || 0;
+            const skippedCached = activeScanStatus.skipped_cached || 0;
+            const currentNew = activeScanStatus.current || 0;
+            const totalNew = activeScanStatus.total || 0;
+            const savedCount = activeScanStatus.saved_count || 0;
+            const totalCachedNow = skippedCached + currentNew;
+            const totalSavedNow = skippedCached + savedCount;
+            const isMatching = activeScanStatus.phase === 'matching';
+
+            const overallPercent =
+              totalFiles > 0
+                ? Math.min(100, Math.round((totalCachedNow / totalFiles) * 1000) / 10)
+                : scanProgressPercent;
+            const existingBarWidth =
+              totalFiles > 0 ? Math.min(100, (skippedCached / totalFiles) * 100) : 0;
+            const newBarWidth =
+              totalFiles > 0
+                ? Math.min(100 - existingBarWidth, (currentNew / totalFiles) * 100)
+                : scanProgressPercent;
+
+            const etaText = formatEtaDuration(activeScanStatus.eta_seconds);
+            const finishClock = formatFinishClock(activeScanStatus.estimated_finish_at);
+            const speed = activeScanStatus.speed_per_sec;
+
+            return (
+              <div className="bg-zinc-800/80 border border-zinc-700 rounded-lg p-3 flex flex-col gap-2">
+                {/* 1行目: ステータス + 推定残り時間/終了予定時刻 */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="text-zinc-200 font-medium">
+                    {activeTab === 'containment' ? '[切り抜き・内包] ' : '[同一動画] '}
+                    {isMatching
+                      ? '内包ペアを照合・キャッシュ更新中...'
+                      : activeScanStatus.target_library
+                        ? `「${activeScanStatus.target_library}」をスキャン中...`
+                        : '全ライブラリをスキャン中...'}
+                  </span>
+                  <span className="font-mono text-zinc-200">
+                    {isMatching ? (
+                      '照合中...'
+                    ) : etaText ? (
+                      <>
+                        残り <span className="text-blue-300 font-semibold">{etaText}</span>
+                        {finishClock && (
+                          <span className="text-zinc-400"> ({finishClock}頃完了)</span>
+                        )}
+                      </>
+                    ) : (
+                      <span className="text-zinc-400">推定時間を計算中...</span>
+                    )}
+                  </span>
+                </div>
+
+                {/* 2行目: 2色スタックプログレスバー（緑=既存キャッシュ / 青=今回処理済み） */}
+                <div className="w-full h-2 bg-zinc-700 rounded-full overflow-hidden flex">
+                  {isMatching ? (
+                    <div className="h-full w-full bg-purple-500 animate-pulse" />
+                  ) : (
+                    <>
+                      {existingBarWidth > 0 && (
+                        <div
+                          className="h-full bg-emerald-500/80 transition-all duration-300"
+                          style={{ width: `${existingBarWidth}%` }}
+                          title={`既存キャッシュ: ${skippedCached}本`}
+                        />
+                      )}
+                      {newBarWidth > 0 && (
+                        <div
+                          className="h-full bg-blue-500 transition-all duration-300"
+                          style={{ width: `${newBarWidth}%` }}
+                          title={`今回処理済: ${currentNew}本`}
+                        />
+                      )}
+                    </>
+                  )}
+                </div>
+
+                {/* 3行目: 全体進捗・キャッシュ内訳・DB保存済み件数・処理速度 */}
+                {!isMatching && (
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-zinc-400">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {totalFiles > 0 ? (
+                        <span className="text-zinc-200 font-semibold font-mono">
+                          全体 {overallPercent.toFixed(1)}% ({totalCachedNow.toLocaleString()} /{' '}
+                          {totalFiles.toLocaleString()}本)
+                        </span>
+                      ) : (
+                        <span className="text-zinc-200 font-mono">
+                          {currentNew} / {totalNew} 件
+                        </span>
+                      )}
+                      {totalFiles > 0 && (
+                        <span className="inline-flex items-center gap-1">
+                          <span className="w-2 h-2 rounded-full bg-emerald-500/80 inline-block" />
+                          既存 {skippedCached.toLocaleString()}
+                        </span>
+                      )}
+                      <span className="inline-flex items-center gap-1">
+                        <span className="w-2 h-2 rounded-full bg-blue-500 inline-block" />
+                        今回 {currentNew.toLocaleString()} / {totalNew.toLocaleString()}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2 font-mono">
+                      <span>DB保存済: {totalSavedNow.toLocaleString()}本</span>
+                      {speed !== null && speed !== undefined && (
+                        <span>· {speed.toFixed(1)}本/秒</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </div>
-              <div className="w-full h-1.5 bg-zinc-700 rounded-full overflow-hidden">
-                <div
-                  className={`h-full bg-blue-500 transition-all duration-300 ${
-                    activeScanStatus.phase === 'matching' ? 'animate-pulse' : ''
-                  }`}
-                  style={{
-                    width:
-                      activeScanStatus.phase === 'matching'
-                        ? '100%'
-                        : `${scanProgressPercent}%`,
-                  }}
-                />
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* 一致度100%の一括削除バー（同一動画タブのみ表示） */}
           {activeTab === 'exact' && !exactLoading && exactMatchGroups.length > 0 && (

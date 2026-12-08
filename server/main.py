@@ -461,14 +461,64 @@ except ImportError:
 init_duplicates_db(DUPLICATES_DB_PATH)
 init_containment_db(DUPLICATES_DB_PATH)
 
-duplicate_scan_state = {
-    "is_scanning": False,
-    "current": 0,
-    "total": 0,
-    "target_library": None,
-    "last_result": None,
-    "error": None,
-}
+def _make_initial_scan_state() -> dict:
+    return {
+        "is_scanning": False,
+        "phase": None,
+        "current": 0,
+        "total": 0,
+        "total_files": 0,
+        "skipped_cached": 0,
+        "saved_count": 0,
+        "started_at": None,
+        "speed_per_sec": None,
+        "eta_seconds": None,
+        "estimated_finish_at": None,
+        "target_library": None,
+        "last_result": None,
+        "error": None,
+    }
+
+
+def _reset_scan_state(state: dict, target_library: str | None, phase: str | None = None):
+    state["is_scanning"] = True
+    state["phase"] = phase
+    state["current"] = 0
+    state["total"] = 0
+    state["total_files"] = 0
+    state["skipped_cached"] = 0
+    state["saved_count"] = 0
+    state["started_at"] = time.time()
+    state["speed_per_sec"] = None
+    state["eta_seconds"] = None
+    state["estimated_finish_at"] = None
+    state["target_library"] = target_library
+    state["error"] = None
+
+
+def _update_scan_progress(state: dict, info: dict):
+    current = info.get("current", 0)
+    total = info.get("total", 0)
+    state["current"] = current
+    state["total"] = total
+    state["total_files"] = info.get("total_files", 0)
+    state["skipped_cached"] = info.get("skipped_cached", 0)
+    state["saved_count"] = info.get("saved_count", 0)
+
+    started_at = state.get("started_at")
+    now = time.time()
+    if started_at and current >= 2 and total > 0:
+        elapsed = now - started_at
+        if elapsed >= 1.0:
+            speed = current / elapsed
+            remaining = max(0, total - current)
+            eta = remaining / speed if speed > 0 else None
+            state["speed_per_sec"] = round(speed, 2)
+            state["eta_seconds"] = round(eta, 1) if eta is not None else None
+            state["estimated_finish_at"] = round(now + eta, 1) if eta is not None else None
+
+
+duplicate_scan_state = _make_initial_scan_state()
 
 
 class DuplicateScanRequest(BaseModel):
@@ -479,15 +529,10 @@ class DuplicateScanRequest(BaseModel):
 
 
 def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force: bool):
-    duplicate_scan_state["is_scanning"] = True
-    duplicate_scan_state["current"] = 0
-    duplicate_scan_state["total"] = 0
-    duplicate_scan_state["target_library"] = target_library
-    duplicate_scan_state["error"] = None
+    _reset_scan_state(duplicate_scan_state, target_library, phase="extracting")
 
-    def _on_progress(current: int, total: int):
-        duplicate_scan_state["current"] = current
-        duplicate_scan_state["total"] = total
+    def _on_progress(info: dict):
+        _update_scan_progress(duplicate_scan_state, info)
 
     try:
         result = scan_and_cache_videos(
@@ -504,6 +549,7 @@ def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force:
         duplicate_scan_state["error"] = str(e)
     finally:
         duplicate_scan_state["is_scanning"] = False
+        duplicate_scan_state["phase"] = None
 
 
 from fastapi.responses import FileResponse
@@ -580,11 +626,7 @@ async def scan_duplicates(request: DuplicateScanRequest, background_tasks: Backg
         target_library = lib_name
 
     if request.run_async:
-        duplicate_scan_state["is_scanning"] = True
-        duplicate_scan_state["current"] = 0
-        duplicate_scan_state["total"] = 0
-        duplicate_scan_state["target_library"] = target_library
-        duplicate_scan_state["error"] = None
+        _reset_scan_state(duplicate_scan_state, target_library, phase="extracting")
         background_tasks.add_task(_run_duplicate_scan_task, target_dir, target_library, request.force)
         return {
             "status": "started",
@@ -847,28 +889,14 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
 
 
 # --- 内包型（切り抜き）重複動画検出 API ---
-containment_scan_state = {
-    "is_scanning": False,
-    "phase": None,
-    "current": 0,
-    "total": 0,
-    "target_library": None,
-    "last_result": None,
-    "error": None,
-}
+containment_scan_state = _make_initial_scan_state()
 
 
 def _run_containment_scan_task(target_dir: str, target_library: str | None, force: bool):
-    containment_scan_state["is_scanning"] = True
-    containment_scan_state["phase"] = "extracting"
-    containment_scan_state["current"] = 0
-    containment_scan_state["total"] = 0
-    containment_scan_state["target_library"] = target_library
-    containment_scan_state["error"] = None
+    _reset_scan_state(containment_scan_state, target_library, phase="extracting")
 
-    def _on_progress(current: int, total: int):
-        containment_scan_state["current"] = current
-        containment_scan_state["total"] = total
+    def _on_progress(info: dict):
+        _update_scan_progress(containment_scan_state, info)
 
     result = None
     try:
@@ -953,11 +981,7 @@ async def scan_containment_duplicates(request: DuplicateScanRequest, background_
         target_library = lib_name
 
     if request.run_async:
-        containment_scan_state["is_scanning"] = True
-        containment_scan_state["current"] = 0
-        containment_scan_state["total"] = 0
-        containment_scan_state["target_library"] = target_library
-        containment_scan_state["error"] = None
+        _reset_scan_state(containment_scan_state, target_library, phase="extracting")
         background_tasks.add_task(_run_containment_scan_task, target_dir, target_library, request.force)
         return {
             "status": "started",
