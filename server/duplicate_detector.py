@@ -11,7 +11,9 @@ BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 MEDIA_DIR = os.path.join(BASE_DIR, "media")
 TRASH_DIR = os.path.join(MEDIA_DIR, "trash")
 DATA_DIR = os.path.join(BASE_DIR, "data")
-DB_PATH = os.path.join(DATA_DIR, "favorites.db")
+DUPLICATES_DB_PATH = os.path.join(DATA_DIR, "duplicates.db")
+FAVORITES_DB_PATH = os.path.join(DATA_DIR, "favorites.db")
+DB_PATH = DUPLICATES_DB_PATH
 
 SAMPLE_RATIOS = (0.10, 0.30, 0.50, 0.70, 0.90)
 BLANK_STD_THRESHOLD = 4.0  # これ未満の標準偏差は単色（黒画面・白画面）フレームとみなす
@@ -418,10 +420,11 @@ def remove_cached_video_hash(rel_path: str, db_path: str = DB_PATH):
 
 
 def find_duplicate_groups(
-    db_path: str = DB_PATH,
+    db_path: str = DUPLICATES_DB_PATH,
     similarity_threshold: float = 0.92,
     max_duration_diff: float = 0.6,
     target_library: str | None = None,
+    favorites_db_path: str = FAVORITES_DB_PATH,
 ) -> list[dict]:
     """
     キャッシュされたハッシュから重複動画グループを検出して返す。
@@ -435,8 +438,15 @@ def find_duplicate_groups(
         cursor.execute("SELECT * FROM video_hashes ORDER BY duration ASC, rel_path ASC")
         rows = [dict(r) for r in cursor.fetchall()]
 
-        cursor.execute("SELECT filename FROM favorites")
-        favorite_filenames = {r[0] for r in cursor.fetchall()}
+    favorite_filenames: set[str] = set()
+    if favorites_db_path and os.path.exists(favorites_db_path):
+        try:
+            with sqlite3.connect(favorites_db_path) as fav_conn:
+                fav_cursor = fav_conn.cursor()
+                fav_cursor.execute("SELECT filename FROM favorites")
+                favorite_filenames = {r[0] for r in fav_cursor.fetchall()}
+        except sqlite3.OperationalError:
+            favorite_filenames = set()
 
     # 実ファイルが存在するもののみ対象にする
     valid_items = []

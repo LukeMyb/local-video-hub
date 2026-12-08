@@ -365,6 +365,7 @@ import sqlite3
 DATA_DIR = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "favorites.db")
+DUPLICATES_DB_PATH = os.path.join(DATA_DIR, "duplicates.db")
 
 def init_favorites_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -439,7 +440,7 @@ except ImportError:
         normalize_rel_path,
     )
 
-init_duplicates_db(DB_PATH)
+init_duplicates_db(DUPLICATES_DB_PATH)
 
 duplicate_scan_state = {
     "is_scanning": False,
@@ -472,7 +473,7 @@ def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force:
     try:
         result = scan_and_cache_videos(
             target_dir=target_dir,
-            db_path=DB_PATH,
+            db_path=DUPLICATES_DB_PATH,
             force=force,
             max_workers=4,
             show_progress=False,
@@ -504,11 +505,12 @@ async def stream_local_video(rel_path: str):
 async def get_duplicates(library: str | None = None, threshold: float = 0.92):
     target_lib = library.strip() if library and library.strip() else None
     groups = find_duplicate_groups(
-        db_path=DB_PATH,
+        db_path=DUPLICATES_DB_PATH,
         similarity_threshold=threshold,
         target_library=target_lib,
+        favorites_db_path=DB_PATH,
     )
-    cached_count = get_cached_video_count(DB_PATH)
+    cached_count = get_cached_video_count(DUPLICATES_DB_PATH)
     return {
         "status": "success",
         "total_groups": len(groups),
@@ -690,7 +692,7 @@ async def resolve_duplicate(request: DuplicateResolveRequest):
             logger.info(f"[DuplicateResolve] Moved to trash: {src_file} -> {dst_file}")
 
         # 4. キャッシュDBから削除した動画のハッシュレコードを除去
-        remove_cached_video_hash(trash_rel, DB_PATH)
+        remove_cached_video_hash(trash_rel, DUPLICATES_DB_PATH)
     except HTTPException:
         raise
     except Exception as e:
@@ -789,7 +791,7 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
                     logger.info(f"[DuplicateResolveBatch] Moved to trash: {src_file} -> {dst_file}")
 
                 # 4. キャッシュから除去
-                remove_cached_video_hash(norm_trash_rel, DB_PATH)
+                remove_cached_video_hash(norm_trash_rel, DUPLICATES_DB_PATH)
                 trashed_rel_paths.append(norm_trash_rel)
                 group_trashed_any = True
             except Exception as e:
