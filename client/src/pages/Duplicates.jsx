@@ -12,10 +12,14 @@ import {
   Maximize2,
   Sparkles,
   Trash2,
+  Copy,
+  Scissors,
 } from 'lucide-react';
 import {
   getDuplicates,
   scanDuplicates,
+  getContainmentDuplicates,
+  scanContainmentDuplicates,
   getBackendVideoStreamUrl,
   resolveDuplicate,
   resolveDuplicatesBatch,
@@ -28,6 +32,7 @@ import {
   refreshLibrary,
 } from '../api/jellyfin';
 import { InfoModal } from '../components/player/InfoModal';
+import { ContainmentPairCard } from '../components/duplicates/ContainmentPairCard';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { formatTime } from '../utils/formatters';
 
@@ -372,9 +377,13 @@ function DuplicateGroupCard({
 
 export default function Duplicates() {
   const navigate = useNavigate();
+  const [activeTab, setActiveTab] = useState('exact'); // 'exact' | 'containment'
   const [groups, setGroups] = useState([]);
   const [cachedCount, setCachedCount] = useState(0);
   const [scanStatus, setScanStatus] = useState(null);
+  const [containmentPairs, setContainmentPairs] = useState([]);
+  const [containmentCachedCount, setContainmentCachedCount] = useState(0);
+  const [containmentScanStatus, setContainmentScanStatus] = useState(null);
   const [libraries, setLibraries] = useState([]);
   const [selectedLibrary, setSelectedLibrary] = useState('');
   const [loading, setLoading] = useState(true);
@@ -468,12 +477,17 @@ export default function Duplicates() {
       if (showSpinner) setLoading(true);
       setError(null);
       try {
-        const data = await getDuplicates({
-          library: selectedLibrary || null,
-        });
-        setGroups(data.groups || []);
-        setCachedCount(data.cached_count || 0);
-        setScanStatus(data.scan_status || null);
+        const libParam = selectedLibrary || null;
+        const [exactData, containmentData] = await Promise.all([
+          getDuplicates({ library: libParam }),
+          getContainmentDuplicates({ library: libParam }),
+        ]);
+        setGroups(exactData.groups || []);
+        setCachedCount(exactData.cached_count || 0);
+        setScanStatus(exactData.scan_status || null);
+        setContainmentPairs(containmentData.pairs || []);
+        setContainmentCachedCount(containmentData.cached_count || 0);
+        setContainmentScanStatus(containmentData.scan_status || null);
       } catch (err) {
         console.error(err);
         setError(err.message || '重複データの取得に失敗しました');
@@ -517,13 +531,18 @@ export default function Duplicates() {
     let cancelled = false;
     const load = async () => {
       try {
-        const data = await getDuplicates({
-          library: selectedLibrary || null,
-        });
+        const libParam = selectedLibrary || null;
+        const [exactData, containmentData] = await Promise.all([
+          getDuplicates({ library: libParam }),
+          getContainmentDuplicates({ library: libParam }),
+        ]);
         if (cancelled) return;
-        setGroups(data.groups || []);
-        setCachedCount(data.cached_count || 0);
-        setScanStatus(data.scan_status || null);
+        setGroups(exactData.groups || []);
+        setCachedCount(exactData.cached_count || 0);
+        setScanStatus(exactData.scan_status || null);
+        setContainmentPairs(containmentData.pairs || []);
+        setContainmentCachedCount(containmentData.cached_count || 0);
+        setContainmentScanStatus(containmentData.scan_status || null);
         setError(null);
       } catch (err) {
         if (cancelled) return;
@@ -540,32 +559,41 @@ export default function Duplicates() {
   }, [selectedLibrary, isLibraryReady]);
 
   // バックグラウンドスキャン実行中は1.5秒おきに進捗をポーリング
+  const isAnyScanning = !!scanStatus?.is_scanning || !!containmentScanStatus?.is_scanning;
   useEffect(() => {
-    if (!scanStatus?.is_scanning) return;
+    if (!isAnyScanning) return;
     const timer = setInterval(() => {
       fetchDuplicateData(false);
     }, 1500);
     return () => clearInterval(timer);
-  }, [scanStatus?.is_scanning, fetchDuplicateData]);
+  }, [isAnyScanning, fetchDuplicateData]);
 
   const handleStartScan = async () => {
     try {
       setError(null);
-      const res = await scanDuplicates({
-        library: selectedLibrary || null,
-        force: false,
-        runAsync: true,
-      });
-      setScanStatus(res.scan_status);
+      if (activeTab === 'containment') {
+        const res = await scanContainmentDuplicates({
+          library: selectedLibrary || null,
+          force: false,
+          runAsync: true,
+        });
+        setContainmentScanStatus(res.scan_status);
+      } else {
+        const res = await scanDuplicates({
+          library: selectedLibrary || null,
+          force: false,
+          runAsync: true,
+        });
+        setScanStatus(res.scan_status);
+      }
       setTimeout(() => fetchDuplicateData(false), 500);
     } catch (err) {
       alert(`スキャン開始エラー: ${err.message}`);
     }
   };
 
-  const handleResolveVideo = async (group, targetVideo, releaseGroupPlayers) => {
-    const keepVideos = group.videos.filter((v) => v.rel_path !== targetVideo.rel_path);
-    if (keepVideos.length === 0) return;
+  const executeSingleResolve = async (targetVideo, keepRelPaths, releasePlayers) => {
+    if (!keepRelPaths || keepRelPaths.length === 0) return;
 
     const inheritNotes = [];
     if (targetVideo.is_favorite) {
@@ -588,14 +616,14 @@ export default function Duplicates() {
     setResolvingRelPath(targetVideo.rel_path);
     try {
       // Windowsでのファイルロック(WinError 32)を防ぐため、削除リクエスト前に<video>のストリーム接続を明示的に破棄する
-      if (releaseGroupPlayers) {
-        releaseGroupPlayers();
+      if (releasePlayers) {
+        releasePlayers();
         await new Promise((resolve) => setTimeout(resolve, 150));
       }
 
       await resolveDuplicate({
         trashRelPath: targetVideo.rel_path,
-        keepRelPaths: keepVideos.map((v) => v.rel_path),
+        keepRelPaths,
         mergeMetadata: true,
       });
 
@@ -623,10 +651,23 @@ export default function Duplicates() {
     }
   };
 
-  const isScanning = !!scanStatus?.is_scanning;
+  const handleResolveVideo = async (group, targetVideo, releaseGroupPlayers) => {
+    const keepRelPaths = group.videos
+      .filter((v) => v.rel_path !== targetVideo.rel_path)
+      .map((v) => v.rel_path);
+    await executeSingleResolve(targetVideo, keepRelPaths, releaseGroupPlayers);
+  };
+
+  const handleResolveContainmentVideo = async (targetVideo, keepVideo, releasePairPlayers) => {
+    if (!keepVideo?.rel_path) return;
+    await executeSingleResolve(targetVideo, [keepVideo.rel_path], releasePairPlayers);
+  };
+
+  const activeScanStatus = activeTab === 'containment' ? containmentScanStatus : scanStatus;
+  const isScanning = !!activeScanStatus?.is_scanning;
   const scanProgressPercent =
-    isScanning && scanStatus?.total > 0
-      ? Math.round((scanStatus.current / scanStatus.total) * 100)
+    isScanning && activeScanStatus?.total > 0
+      ? Math.round((activeScanStatus.current / activeScanStatus.total) * 100)
       : 0;
 
   const exactMatchGroups = useMemo(
@@ -729,9 +770,25 @@ export default function Duplicates() {
                   重複動画の確認
                 </h1>
                 <p className="text-xs text-zinc-400">
-                  検出: <span className="text-zinc-100 font-semibold">{groups.length}</span> グループ
-                  <span className="mx-1.5 text-zinc-600">|</span>
-                  キャッシュ済: <span className="text-zinc-300">{cachedCount}</span> 本
+                  {activeTab === 'containment' ? (
+                    <>
+                      検出:{' '}
+                      <span className="text-zinc-100 font-semibold">
+                        {containmentPairs.length}
+                      </span>{' '}
+                      ペア
+                      <span className="mx-1.5 text-zinc-600">|</span>
+                      キャッシュ済:{' '}
+                      <span className="text-zinc-300">{containmentCachedCount}</span> 本
+                    </>
+                  ) : (
+                    <>
+                      検出: <span className="text-zinc-100 font-semibold">{groups.length}</span>{' '}
+                      グループ
+                      <span className="mx-1.5 text-zinc-600">|</span>
+                      キャッシュ済: <span className="text-zinc-300">{cachedCount}</span> 本
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -763,7 +820,11 @@ export default function Duplicates() {
                     ? 'bg-blue-600/40 text-blue-200 cursor-not-allowed'
                     : 'bg-blue-600 hover:bg-blue-500 text-white'
                 }`}
-                title="新規・未キャッシュの動画のハッシュを計算します"
+                title={
+                  activeTab === 'containment'
+                    ? '新規・未キャッシュ動画の0.5秒間隔タイムラインハッシュを抽出します'
+                    : '新規・未キャッシュの動画のハッシュを計算します'
+                }
               >
                 <RefreshCw size={15} className={isScanning ? 'animate-spin' : ''} />
                 <span>{isScanning ? 'スキャン中...' : 'スキャン'}</span>
@@ -771,17 +832,52 @@ export default function Duplicates() {
             </div>
           </div>
 
+          {/* モード切り替えタブ（同一動画 / 切り抜き・内包） */}
+          <div className="flex items-center gap-1.5 bg-zinc-950/70 p-1 rounded-lg border border-zinc-800/80 w-full sm:w-fit">
+            <button
+              type="button"
+              onClick={() => setActiveTab('exact')}
+              className={`flex-1 sm:flex-none px-3 py-1.5 rounded-md text-xs md:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                activeTab === 'exact'
+                  ? 'bg-zinc-800 text-white shadow'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Copy size={14} />
+              <span>同一動画</span>
+              <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-zinc-700/80 text-zinc-200 font-mono">
+                {groups.length}
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('containment')}
+              className={`flex-1 sm:flex-none px-3 py-1.5 rounded-md text-xs md:text-sm font-medium flex items-center justify-center gap-1.5 transition-colors ${
+                activeTab === 'containment'
+                  ? 'bg-zinc-800 text-white shadow'
+                  : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              <Scissors size={14} />
+              <span>切り抜き・内包</span>
+              <span className="px-1.5 py-0.5 text-[10px] rounded-full bg-zinc-700/80 text-zinc-200 font-mono">
+                {containmentPairs.length}
+              </span>
+            </button>
+          </div>
+
           {/* スキャン進捗バー */}
           {isScanning && (
             <div className="bg-zinc-800/80 border border-zinc-700 rounded-lg p-2.5 flex flex-col gap-1.5">
               <div className="flex items-center justify-between text-xs text-zinc-300">
                 <span>
-                  {scanStatus.target_library
-                    ? `「${scanStatus.target_library}」をスキャン中...`
+                  {activeTab === 'containment' ? '[切り抜き・内包] ' : ''}
+                  {activeScanStatus.target_library
+                    ? `「${activeScanStatus.target_library}」をスキャン中...`
                     : '全ライブラリをスキャン中...'}
                 </span>
                 <span className="font-mono">
-                  {scanStatus.current} / {scanStatus.total} 件 ({scanProgressPercent}%)
+                  {activeScanStatus.current} / {activeScanStatus.total} 件 ({scanProgressPercent}%)
                 </span>
               </div>
               <div className="w-full h-1.5 bg-zinc-700 rounded-full overflow-hidden">
@@ -793,8 +889,8 @@ export default function Duplicates() {
             </div>
           )}
 
-          {/* 一致度100%の一括削除バー */}
-          {!loading && exactMatchGroups.length > 0 && (
+          {/* 一致度100%の一括削除バー（同一動画タブのみ表示） */}
+          {activeTab === 'exact' && !loading && exactMatchGroups.length > 0 && (
             <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs text-zinc-300">
                 一致度100%:{' '}
@@ -832,8 +928,43 @@ export default function Duplicates() {
 
         {loading ? (
           <div className="py-16 text-center text-zinc-500 text-sm">
-            重複動画グループを読み込み中...
+            重複動画データを読み込み中...
           </div>
+        ) : activeTab === 'containment' ? (
+          containmentPairs.length === 0 ? (
+            <div className="py-16 px-4 text-center bg-zinc-900/50 border border-zinc-800/80 rounded-xl flex flex-col items-center gap-3">
+              <Sparkles size={32} className="text-zinc-500" />
+              <div className="text-sm md:text-base font-medium text-zinc-300">
+                切り抜き・内包の重複ペアは見つかりませんでした
+              </div>
+              <p className="text-xs text-zinc-500 max-w-md">
+                まだタイムラインスキャンしていないライブラリがある場合は、右上の「スキャン」ボタンを押すと0.5秒間隔のハッシュ抽出と内包検出が行われます。
+              </p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-4">
+              {containmentPairs.map((pair, index) => (
+                <ContainmentPairCard
+                  key={pair.pair_id}
+                  pair={pair}
+                  pairIndex={index}
+                  jellyfinMap={jellyfinMap}
+                  resolvingRelPath={resolvingRelPath}
+                  savedVolume={savedVolume}
+                  savedIsMuted={savedIsMuted}
+                  onOpenTags={(filename, tags) =>
+                    setTagModalInfo({
+                      isOpen: true,
+                      filename,
+                      tags: (tags || []).map((t) => t.replace(/ /g, '_')),
+                    })
+                  }
+                  onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
+                  onResolvePairVideo={handleResolveContainmentVideo}
+                />
+              ))}
+            </div>
+          )
         ) : groups.length === 0 ? (
           <div className="py-16 px-4 text-center bg-zinc-900/50 border border-zinc-800/80 rounded-xl flex flex-col items-center gap-3">
             <Sparkles size={32} className="text-zinc-500" />
