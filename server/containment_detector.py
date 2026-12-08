@@ -517,10 +517,116 @@ def _verify_containment_alignment(
     return coverage, avg_similarity, matched_frames, valid_child_frames
 
 
+def _compute_hv_dhash_and_hsv_hist(frame: np.ndarray) -> tuple[int, int, np.ndarray]:
+    """1フレームから横64bit dHash、縦64bit dHash、正規化HSV色ヒストグラムを計算する"""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    resized_h = cv2.resize(gray, (9, 8), interpolation=cv2.INTER_AREA)
+    diff_h = (resized_h[:, 1:] > resized_h[:, :-1]).flatten()
+    bits_h = int("".join("1" if b else "0" for b in diff_h), 2)
+
+    resized_v = cv2.resize(gray, (8, 9), interpolation=cv2.INTER_AREA)
+    diff_v = (resized_v[1:, :] > resized_v[:-1, :]).flatten()
+    bits_v = int("".join("1" if b else "0" for b in diff_v), 2)
+
+    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+    cv2.normalize(hist, hist)
+    return bits_h, bits_v, hist
+
+
+def _verify_containment_visual(
+    parent_path: str,
+    child_path: str,
+    start_sec: float,
+    child_duration: float,
+    max_v_dist: int = 16,
+    min_hist_corr: float = 0.35,
+) -> bool:
+    """
+    候補ペアに対して実フレーム3点(20%, 50%, 80%)を抽出し、
+    縦方向64bit dHashとHSV色ヒストグラム相関で誤検出を除外する精密検証を行う。
+    """
+    cap_p = cv2.VideoCapture(parent_path)
+    cap_c = cv2.VideoCapture(child_path)
+    if not cap_p.isOpened() or not cap_c.isOpened():
+        cap_p.release()
+        cap_c.release()
+        return True
+
+    v_dists = []
+    h_dists = []
+    corrs = []
+
+    try:
+        for ratio in (0.20, 0.50, 0.80):
+            tc = max(0.0, child_duration * ratio)
+            tp = max(0.0, start_sec + tc)
+
+            cap_c.set(cv2.CAP_PROP_POS_MSEC, tc * 1000.0)
+            rc, fc = cap_c.read()
+            if not rc or fc is None:
+                continue
+
+            hc, vc, hist_c = _compute_hv_dhash_and_hsv_hist(fc)
+
+            best_vd = 64
+            best_hd = 64
+            best_corr = -1.0
+
+            # まず位相ズレ 0.0秒 を確認し、十分一致していれば追加シークを省略して高速化する
+            for delta in (0.0, -0.5, 0.5):
+                cand_tp = max(0.0, tp + delta)
+                cap_p.set(cv2.CAP_PROP_POS_MSEC, cand_tp * 1000.0)
+                rp, fp = cap_p.read()
+                if not rp or fp is None:
+                    continue
+
+                hp, vp, hist_p = _compute_hv_dhash_and_hsv_hist(fp)
+                hd = (hc ^ hp).bit_count()
+                vd = (vc ^ vp).bit_count()
+                corr = float(cv2.compareHist(hist_c, hist_p, cv2.HISTCMP_CORREL))
+
+                if vd < best_vd:
+                    best_vd = vd
+                if hd < best_hd:
+                    best_hd = hd
+                if corr > best_corr:
+                    best_corr = corr
+
+                if delta == 0.0 and best_vd <= 12 and best_corr >= 0.50:
+                    break
+
+            if best_corr > -1.0:
+                v_dists.append(best_vd)
+                h_dists.append(best_hd)
+                corrs.append(best_corr)
+    except Exception:
+        return True
+    finally:
+        cap_p.release()
+        cap_c.release()
+
+    if not v_dists:
+        return True
+
+    med_vd = float(np.median(v_dists))
+    med_hd = float(np.median(h_dists))
+    med_corr = float(np.median(corrs))
+
+    if med_vd > max_v_dist:
+        return False
+    # 縦横dHashが非常に強く一致している場合(色調変換・モノクロ化等)は色相関の基準を緩和する
+    if med_vd <= 10 and med_hd <= 10:
+        return med_corr >= 0.20
+    return med_corr >= min_hist_corr
+
+
 def find_containment_pairs(
     db_path: str = DUPLICATES_DB_PATH,
     favorites_db_path: str = FAVORITES_DB_PATH,
     target_library: str | None = None,
+    same_library_only: bool = True,
+    verify_visual: bool = True,
     min_child_duration: float = 3.0,
     min_duration_diff: float = 2.0,
     min_coverage: float = 0.75,
@@ -635,17 +741,23 @@ def find_containment_pairs(
                     seen_for_frame.add(key)
 
                     parent = items[p_idx]
+                    if same_library_only and parent["library"] != child["library"]:
+                        continue
                     if (parent["duration"] - c_dur) < min_duration_diff:
                         continue
                     if abs(parent["aspect"] - c_aspect) > 0.12:
                         continue
 
-                    # ライブラリ絞り込みが指定されている場合、どちらも対象外ならスキップ
-                    if target_library and (
-                        child["library"] != target_library
-                        and parent["library"] != target_library
-                    ):
-                        continue
+                    # ライブラリ絞り込みが指定されている場合、対象外ならスキップ
+                    if target_library:
+                        if same_library_only:
+                            if child["library"] != target_library:
+                                continue
+                        elif (
+                            child["library"] != target_library
+                            and parent["library"] != target_library
+                        ):
+                            continue
 
                     h_p = parent["hashes"][t_p]
                     if (h_c ^ h_p).bit_count() <= max_vote_dist:
@@ -691,6 +803,11 @@ def find_containment_pairs(
 
                 parent_tags = read_nfo_tags(parent["full_path"])
                 child_tags = read_nfo_tags(child["full_path"])
+                c_unique_ratio = (
+                    len({c_hashes[idx] for idx in c_valid}) / c_valid_count
+                    if c_valid_count > 0
+                    else 0.0
+                )
 
                 pair_id = f"{parent['rel_path']}>>{child['rel_path']}"
                 pairs.append({
@@ -701,6 +818,11 @@ def find_containment_pairs(
                     "valid_child_frames": valid_frames,
                     "match_start_sec": start_sec,
                     "match_end_sec": end_sec,
+                    "_needs_visual_verify": (
+                        (avg_sim * 100.0) < 94.0
+                        or valid_frames < 15
+                        or c_unique_ratio < 0.50
+                    ),
                     "parent": {
                         "rel_path": parent["rel_path"],
                         "full_path": parent["full_path"],
@@ -731,6 +853,41 @@ def find_containment_pairs(
                     },
                 })
 
+    # 4. 誤検出リスクのある候補(一致度94%未満 / 短尺 / 動きの少ない動画)を実フレーム検証で絞り込む
+    if verify_visual and pairs:
+        verified_pairs = []
+        to_verify = []
+        for p in pairs:
+            needs_check = p.pop("_needs_visual_verify", True)
+            if needs_check:
+                to_verify.append(p)
+            else:
+                verified_pairs.append(p)
+
+        if to_verify:
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                future_to_pair = {
+                    executor.submit(
+                        _verify_containment_visual,
+                        p["parent"]["full_path"],
+                        p["child"]["full_path"],
+                        p["match_start_sec"],
+                        p["child"]["duration"],
+                    ): p
+                    for p in to_verify
+                }
+                for future in as_completed(future_to_pair):
+                    pair = future_to_pair[future]
+                    try:
+                        if future.result():
+                            verified_pairs.append(pair)
+                    except Exception:
+                        verified_pairs.append(pair)
+        pairs = verified_pairs
+    else:
+        for p in pairs:
+            p.pop("_needs_visual_verify", None)
+
     # カバー率 → 一致度 → 子動画のファイルサイズが大きい順にソート
     pairs.sort(
         key=lambda p: (p["coverage"], p["similarity"], p["child"]["file_size"]),
@@ -742,6 +899,8 @@ def find_containment_pairs(
 def rebuild_containment_pairs_cache(
     db_path: str = DUPLICATES_DB_PATH,
     favorites_db_path: str = FAVORITES_DB_PATH,
+    same_library_only: bool = True,
+    verify_visual: bool = True,
     min_child_duration: float = 3.0,
     min_duration_diff: float = 2.0,
     min_coverage: float = 0.75,
@@ -756,6 +915,8 @@ def rebuild_containment_pairs_cache(
         db_path=db_path,
         favorites_db_path=favorites_db_path,
         target_library=None,
+        same_library_only=same_library_only,
+        verify_visual=verify_visual,
         min_child_duration=min_child_duration,
         min_duration_diff=min_duration_diff,
         min_coverage=min_coverage,
@@ -799,6 +960,7 @@ def get_cached_containment_pairs(
     db_path: str = DUPLICATES_DB_PATH,
     favorites_db_path: str = FAVORITES_DB_PATH,
     target_library: str | None = None,
+    same_library_only: bool = True,
 ) -> list[dict]:
     """
     containment_pairs テーブルにキャッシュされた検出結果を高速に読み出して返す（再計算なし）。
@@ -820,11 +982,22 @@ def get_cached_containment_pairs(
             JOIN video_timeline_hashes p ON cp.parent_rel_path = p.rel_path
             JOIN video_timeline_hashes c ON cp.child_rel_path = c.rel_path
         """
-        if target_library:
+        if target_library and same_library_only:
+            cursor.execute(
+                base_sql + " WHERE cp.parent_library = ? AND cp.child_library = ? "
+                "ORDER BY cp.coverage DESC, cp.similarity DESC, c.file_size DESC",
+                (target_library, target_library),
+            )
+        elif target_library:
             cursor.execute(
                 base_sql + " WHERE cp.parent_library = ? OR cp.child_library = ? "
                 "ORDER BY cp.coverage DESC, cp.similarity DESC, c.file_size DESC",
                 (target_library, target_library),
+            )
+        elif same_library_only:
+            cursor.execute(
+                base_sql + " WHERE cp.parent_library = cp.child_library "
+                "ORDER BY cp.coverage DESC, cp.similarity DESC, c.file_size DESC"
             )
         else:
             cursor.execute(
