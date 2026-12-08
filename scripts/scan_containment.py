@@ -10,7 +10,8 @@ if BASE_DIR not in sys.path:
 from server.duplicate_detector import MEDIA_DIR
 from server.containment_detector import (
     scan_and_cache_timelines,
-    find_containment_pairs,
+    rebuild_containment_pairs_cache,
+    get_cached_containment_pairs,
     DEFAULT_INTERVAL_SEC,
 )
 
@@ -102,10 +103,12 @@ def main():
     print(f"抽出所要時間        : {elapsed_scan:.2f} 秒")
 
     t1 = time.time()
-    pairs = find_containment_pairs(
-        target_library=target_library,
+    rebuild_containment_pairs_cache(
         min_coverage=args.coverage,
         min_similarity=args.similarity,
+    )
+    pairs = get_cached_containment_pairs(
+        target_library=target_library,
     )
     elapsed_cmp = time.time() - t1
 

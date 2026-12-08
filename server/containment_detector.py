@@ -32,11 +32,12 @@ except ImportError:
 FFMPEG_PATH = os.path.join(BASE_DIR, "bin", "ffmpeg.exe")
 DEFAULT_INTERVAL_SEC = 0.5
 BLANK_STD_THRESHOLD = 4.0
-MAX_BUCKET_POSTINGS = 800  # 頻出ノイズチャンク（黒帯・フェード等）の枝刈り上限
+MAX_BUCKET_POSTINGS = 300  # 頻出ノイズチャンク（黒帯・フェード等）の枝刈り上限
+MAX_QUERY_FRAMES = 40      # 投票フェーズで子動画からクエリする最大フレーム数
 
 
 def init_containment_db(db_path: str = DUPLICATES_DB_PATH):
-    """内包型重複検出用のタイムラインハッシュテーブルを初期化する"""
+    """内包型重複検出用のタイムラインハッシュテーブルと検出結果キャッシュテーブルを初期化する"""
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
@@ -55,6 +56,22 @@ def init_containment_db(db_path: str = DUPLICATES_DB_PATH):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS containment_pairs (
+                pair_id TEXT PRIMARY KEY,
+                parent_rel_path TEXT NOT NULL,
+                child_rel_path TEXT NOT NULL,
+                parent_library TEXT NOT NULL,
+                child_library TEXT NOT NULL,
+                coverage REAL NOT NULL,
+                similarity REAL NOT NULL,
+                matched_frames INTEGER NOT NULL,
+                valid_child_frames INTEGER NOT NULL,
+                match_start_sec REAL NOT NULL,
+                match_end_sec REAL NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
         conn.commit()
 
 
@@ -69,11 +86,15 @@ def get_cached_timeline_count(db_path: str = DUPLICATES_DB_PATH) -> int:
 
 
 def remove_cached_timeline_hash(rel_path: str, db_path: str = DUPLICATES_DB_PATH):
-    """ゴミ箱へ移動した動画のタイムラインキャッシュを削除する"""
+    """ゴミ箱へ移動した動画のタイムラインキャッシュおよび検出済み内包ペアを削除する"""
     init_containment_db(db_path)
     norm_rel = rel_path.replace("\\", "/")
     with sqlite3.connect(db_path) as conn:
         conn.execute("DELETE FROM video_timeline_hashes WHERE rel_path = ?", (norm_rel,))
+        conn.execute(
+            "DELETE FROM containment_pairs WHERE parent_rel_path = ? OR child_rel_path = ?",
+            (norm_rel, norm_rel),
+        )
         conn.commit()
 
 
@@ -460,10 +481,16 @@ def find_containment_pairs(
         c_interval = child["interval_sec"]
 
         # 投票計算: parent_idx -> { offset -> vote_count }
-        # 同一フレーム(t_c)が複数バンドで同じ(p_idx, t_p)に重複投票しないよう visited で制御
+        # 長尺の子動画でも高速に投票できるよう、最大 MAX_QUERY_FRAMES 点に等間隔サンプリングしてクエリする
+        if c_valid_count > MAX_QUERY_FRAMES:
+            step = c_valid_count / MAX_QUERY_FRAMES
+            query_indices = [c_valid[int(i * step)] for i in range(MAX_QUERY_FRAMES)]
+        else:
+            query_indices = c_valid
+
         votes: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
 
-        for t_c in c_valid:
+        for t_c in query_indices:
             h_c = c_hashes[t_c]
             chunks = (
                 h_c & 0xFFFF,
@@ -507,7 +534,7 @@ def find_containment_pairs(
                             votes[p_idx][offset] += 1
 
         # 3. 投票が集中した親候補に対して精密検証を実施
-        min_votes_required = max(3, int(c_valid_count * 0.25))
+        min_votes_required = max(3, int(len(query_indices) * 0.20))
 
         for p_idx, offset_counts in votes.items():
             # ±1フレームの揺らぎを合算したベストオフセットを探索
@@ -589,4 +616,161 @@ def find_containment_pairs(
         key=lambda p: (p["coverage"], p["similarity"], p["child"]["file_size"]),
         reverse=True,
     )
+    return pairs
+
+
+def rebuild_containment_pairs_cache(
+    db_path: str = DUPLICATES_DB_PATH,
+    favorites_db_path: str = FAVORITES_DB_PATH,
+    min_child_duration: float = 3.0,
+    min_duration_diff: float = 2.0,
+    min_coverage: float = 0.75,
+    min_similarity: float = 0.88,
+) -> int:
+    """
+    全キャッシュ動画から内包ペアを計算し、containment_pairs テーブルへ保存する。
+    保存したペア件数を返す。
+    """
+    init_containment_db(db_path)
+    pairs = find_containment_pairs(
+        db_path=db_path,
+        favorites_db_path=favorites_db_path,
+        target_library=None,
+        min_child_duration=min_child_duration,
+        min_duration_diff=min_duration_diff,
+        min_coverage=min_coverage,
+        min_similarity=min_similarity,
+    )
+
+    rows = [
+        (
+            p["pair_id"],
+            p["parent"]["rel_path"],
+            p["child"]["rel_path"],
+            p["parent"]["library"],
+            p["child"]["library"],
+            p["coverage"],
+            p["similarity"],
+            p["matched_frames"],
+            p["valid_child_frames"],
+            p["match_start_sec"],
+            p["match_end_sec"],
+        )
+        for p in pairs
+    ]
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DELETE FROM containment_pairs")
+        if rows:
+            conn.executemany("""
+                INSERT OR REPLACE INTO containment_pairs (
+                    pair_id, parent_rel_path, child_rel_path,
+                    parent_library, child_library,
+                    coverage, similarity, matched_frames, valid_child_frames,
+                    match_start_sec, match_end_sec, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+            """, rows)
+        conn.commit()
+
+    return len(rows)
+
+
+def get_cached_containment_pairs(
+    db_path: str = DUPLICATES_DB_PATH,
+    favorites_db_path: str = FAVORITES_DB_PATH,
+    target_library: str | None = None,
+) -> list[dict]:
+    """
+    containment_pairs テーブルにキャッシュされた検出結果を高速に読み出して返す（再計算なし）。
+    """
+    init_containment_db(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        cursor = conn.cursor()
+
+        base_sql = """
+            SELECT
+                cp.*,
+                p.filename AS p_filename, p.library AS p_library, p.file_size AS p_file_size,
+                p.mtime AS p_mtime, p.duration AS p_duration, p.width AS p_width, p.height AS p_height,
+                c.filename AS c_filename, c.library AS c_library, c.file_size AS c_file_size,
+                c.mtime AS c_mtime, c.duration AS c_duration, c.width AS c_width, c.height AS c_height
+            FROM containment_pairs cp
+            JOIN video_timeline_hashes p ON cp.parent_rel_path = p.rel_path
+            JOIN video_timeline_hashes c ON cp.child_rel_path = c.rel_path
+        """
+        if target_library:
+            cursor.execute(
+                base_sql + " WHERE cp.parent_library = ? OR cp.child_library = ? "
+                "ORDER BY cp.coverage DESC, cp.similarity DESC, c.file_size DESC",
+                (target_library, target_library),
+            )
+        else:
+            cursor.execute(
+                base_sql + " ORDER BY cp.coverage DESC, cp.similarity DESC, c.file_size DESC"
+            )
+        rows = [dict(r) for r in cursor.fetchall()]
+
+    if not rows:
+        return []
+
+    favorite_filenames: set[str] = set()
+    if favorites_db_path and os.path.exists(favorites_db_path):
+        try:
+            with sqlite3.connect(favorites_db_path) as fav_conn:
+                fav_cursor = fav_conn.cursor()
+                fav_cursor.execute("SELECT filename FROM favorites")
+                favorite_filenames = {r[0] for r in fav_cursor.fetchall()}
+        except sqlite3.OperationalError:
+            favorite_filenames = set()
+
+    pairs = []
+    for r in rows:
+        p_full = os.path.join(MEDIA_DIR, r["parent_rel_path"].replace("/", os.sep))
+        c_full = os.path.join(MEDIA_DIR, r["child_rel_path"].replace("/", os.sep))
+        if not os.path.exists(p_full) or not os.path.exists(c_full):
+            continue
+
+        p_tags = read_nfo_tags(p_full)
+        c_tags = read_nfo_tags(c_full)
+
+        pairs.append({
+            "pair_id": r["pair_id"],
+            "coverage": r["coverage"],
+            "similarity": r["similarity"],
+            "matched_frames": r["matched_frames"],
+            "valid_child_frames": r["valid_child_frames"],
+            "match_start_sec": r["match_start_sec"],
+            "match_end_sec": r["match_end_sec"],
+            "parent": {
+                "rel_path": r["parent_rel_path"],
+                "full_path": p_full,
+                "filename": r["p_filename"],
+                "library": r["p_library"],
+                "file_size": r["p_file_size"],
+                "mtime": r["p_mtime"],
+                "duration": r["p_duration"],
+                "width": r["p_width"],
+                "height": r["p_height"],
+                "is_favorite": r["p_filename"] in favorite_filenames,
+                "tags": p_tags,
+                "tag_count": len(p_tags),
+            },
+            "child": {
+                "rel_path": r["child_rel_path"],
+                "full_path": c_full,
+                "filename": r["c_filename"],
+                "library": r["c_library"],
+                "file_size": r["c_file_size"],
+                "mtime": r["c_mtime"],
+                "duration": r["c_duration"],
+                "width": r["c_width"],
+                "height": r["c_height"],
+                "is_favorite": r["c_filename"] in favorite_filenames,
+                "tags": c_tags,
+                "tag_count": len(c_tags),
+            },
+        })
+
     return pairs

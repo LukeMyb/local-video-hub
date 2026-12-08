@@ -434,6 +434,8 @@ try:
         find_containment_pairs,
         get_cached_timeline_count,
         remove_cached_timeline_hash,
+        rebuild_containment_pairs_cache,
+        get_cached_containment_pairs,
     )
 except ImportError:
     from duplicate_detector import (
@@ -452,6 +454,8 @@ except ImportError:
         find_containment_pairs,
         get_cached_timeline_count,
         remove_cached_timeline_hash,
+        rebuild_containment_pairs_cache,
+        get_cached_containment_pairs,
     )
 
 init_duplicates_db(DUPLICATES_DB_PATH)
@@ -516,8 +520,17 @@ async def stream_local_video(rel_path: str):
     return FileResponse(full_path, media_type="video/mp4")
 
 
+@app.get("/api/duplicates/scan-status")
+def get_duplicate_scan_status():
+    return {
+        "status": "success",
+        "exact_scan_status": duplicate_scan_state,
+        "containment_scan_status": containment_scan_state,
+    }
+
+
 @app.get("/api/duplicates")
-async def get_duplicates(library: str | None = None, threshold: float = 0.92):
+def get_duplicates(library: str | None = None, threshold: float = 0.92):
     target_lib = library.strip() if library and library.strip() else None
     groups = find_duplicate_groups(
         db_path=DUPLICATES_DB_PATH,
@@ -836,6 +849,7 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
 # --- 内包型（切り抜き）重複動画検出 API ---
 containment_scan_state = {
     "is_scanning": False,
+    "phase": None,
     "current": 0,
     "total": 0,
     "target_library": None,
@@ -846,6 +860,7 @@ containment_scan_state = {
 
 def _run_containment_scan_task(target_dir: str, target_library: str | None, force: bool):
     containment_scan_state["is_scanning"] = True
+    containment_scan_state["phase"] = "extracting"
     containment_scan_state["current"] = 0
     containment_scan_state["total"] = 0
     containment_scan_state["target_library"] = target_library
@@ -864,27 +879,28 @@ def _run_containment_scan_task(target_dir: str, target_library: str | None, forc
             show_progress=False,
             progress_callback=_on_progress,
         )
+        containment_scan_state["phase"] = "matching"
+        matched_pairs = rebuild_containment_pairs_cache(
+            db_path=DUPLICATES_DB_PATH,
+            favorites_db_path=DB_PATH,
+        )
+        result["matched_pairs"] = matched_pairs
         containment_scan_state["last_result"] = result
     except Exception as e:
         logger.error(f"内包重複スキャン中にエラーが発生しました: {e}")
         containment_scan_state["error"] = str(e)
     finally:
         containment_scan_state["is_scanning"] = False
+        containment_scan_state["phase"] = None
 
 
 @app.get("/api/duplicates/containment")
-async def get_containment_duplicates(
-    library: str | None = None,
-    min_coverage: float = 0.75,
-    min_similarity: float = 0.88,
-):
+def get_containment_duplicates(library: str | None = None):
     target_lib = library.strip() if library and library.strip() else None
-    pairs = find_containment_pairs(
+    pairs = get_cached_containment_pairs(
         db_path=DUPLICATES_DB_PATH,
         favorites_db_path=DB_PATH,
         target_library=target_lib,
-        min_coverage=min_coverage,
-        min_similarity=min_similarity,
     )
     cached_count = get_cached_timeline_count(DUPLICATES_DB_PATH)
     return {

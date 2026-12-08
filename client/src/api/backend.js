@@ -234,6 +234,15 @@ export const scanContainmentDuplicates = async ({
   return response.json();
 };
 
+export const getDuplicateScanStatus = async () => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/scan-status`);
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || 'スキャン進捗の取得に失敗しました');
+  }
+  return response.json();
+};
+
 export const getSystemStatus = async () => {
   const response = await fetch(`${BACKEND_URL}/api/system/status`);
   if (!response.ok) {

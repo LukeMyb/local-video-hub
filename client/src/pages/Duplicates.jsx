@@ -20,6 +20,7 @@ import {
   scanDuplicates,
   getContainmentDuplicates,
   scanContainmentDuplicates,
+  getDuplicateScanStatus,
   getBackendVideoStreamUrl,
   resolveDuplicate,
   resolveDuplicatesBatch,
@@ -386,7 +387,8 @@ export default function Duplicates() {
   const [containmentScanStatus, setContainmentScanStatus] = useState(null);
   const [libraries, setLibraries] = useState([]);
   const [selectedLibrary, setSelectedLibrary] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [exactLoading, setExactLoading] = useState(true);
+  const [containmentLoading, setContainmentLoading] = useState(true);
   const [error, setError] = useState(null);
   const [resolvingRelPath, setResolvingRelPath] = useState(null);
   const [isBulkResolving, setIsBulkResolving] = useState(false);
@@ -472,30 +474,55 @@ export default function Duplicates() {
     return { byRelPath, byFileName };
   }, [jellyfinItems]);
 
-  const fetchDuplicateData = useCallback(
+  const fetchExactData = useCallback(
     async (showSpinner = false) => {
-      if (showSpinner) setLoading(true);
-      setError(null);
+      if (showSpinner) setExactLoading(true);
       try {
-        const libParam = selectedLibrary || null;
-        const [exactData, containmentData] = await Promise.all([
-          getDuplicates({ library: libParam }),
-          getContainmentDuplicates({ library: libParam }),
-        ]);
+        const exactData = await getDuplicates({
+          library: selectedLibrary || null,
+        });
         setGroups(exactData.groups || []);
         setCachedCount(exactData.cached_count || 0);
         setScanStatus(exactData.scan_status || null);
+        setError(null);
+      } catch (err) {
+        console.error(err);
+        setError(err.message || '重複データの取得に失敗しました');
+      } finally {
+        if (showSpinner) setExactLoading(false);
+      }
+    },
+    [selectedLibrary]
+  );
+
+  const fetchContainmentData = useCallback(
+    async (showSpinner = false) => {
+      if (showSpinner) setContainmentLoading(true);
+      try {
+        const containmentData = await getContainmentDuplicates({
+          library: selectedLibrary || null,
+        });
         setContainmentPairs(containmentData.pairs || []);
         setContainmentCachedCount(containmentData.cached_count || 0);
         setContainmentScanStatus(containmentData.scan_status || null);
       } catch (err) {
         console.error(err);
-        setError(err.message || '重複データの取得に失敗しました');
+        setError(err.message || '内包重複データの取得に失敗しました');
       } finally {
-        if (showSpinner) setLoading(false);
+        if (showSpinner) setContainmentLoading(false);
       }
     },
     [selectedLibrary]
+  );
+
+  const fetchDuplicateData = useCallback(
+    async (showSpinner = false) => {
+      await Promise.all([
+        fetchExactData(showSpinner),
+        fetchContainmentData(showSpinner),
+      ]);
+    },
+    [fetchExactData, fetchContainmentData]
   );
 
   // 初回マウント時にライブラリ一覧とJellyfin全動画リストを取得
@@ -525,48 +552,75 @@ export default function Duplicates() {
       .catch((err) => console.error('Failed to fetch videos for thumbnail map:', err));
   }, [homeLibraryId]);
 
-  // 選択ライブラリ変更時に重複一覧を取得
+  // 選択ライブラリ変更時に「同一動画」と「切り抜き・内包」を独立して並列取得（遅い方に引きずられない）
   useEffect(() => {
     if (!isLibraryReady) return;
     let cancelled = false;
-    const load = async () => {
-      try {
-        const libParam = selectedLibrary || null;
-        const [exactData, containmentData] = await Promise.all([
-          getDuplicates({ library: libParam }),
-          getContainmentDuplicates({ library: libParam }),
-        ]);
+    const libParam = selectedLibrary || null;
+
+    getDuplicates({ library: libParam })
+      .then((exactData) => {
         if (cancelled) return;
         setGroups(exactData.groups || []);
         setCachedCount(exactData.cached_count || 0);
         setScanStatus(exactData.scan_status || null);
-        setContainmentPairs(containmentData.pairs || []);
-        setContainmentCachedCount(containmentData.cached_count || 0);
-        setContainmentScanStatus(containmentData.scan_status || null);
         setError(null);
-      } catch (err) {
+      })
+      .catch((err) => {
         if (cancelled) return;
         console.error(err);
         setError(err.message || '重複データの取得に失敗しました');
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    };
-    load();
+      })
+      .finally(() => {
+        if (!cancelled) setExactLoading(false);
+      });
+
+    getContainmentDuplicates({ library: libParam })
+      .then((containmentData) => {
+        if (cancelled) return;
+        setContainmentPairs(containmentData.pairs || []);
+        setContainmentCachedCount(containmentData.cached_count || 0);
+        setContainmentScanStatus(containmentData.scan_status || null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error(err);
+      })
+      .finally(() => {
+        if (!cancelled) setContainmentLoading(false);
+      });
+
     return () => {
       cancelled = true;
     };
   }, [selectedLibrary, isLibraryReady]);
 
-  // バックグラウンドスキャン実行中は1.5秒おきに進捗をポーリング
-  const isAnyScanning = !!scanStatus?.is_scanning || !!containmentScanStatus?.is_scanning;
+  // バックグラウンドスキャン実行中は軽量な scan-status エンドポイントのみ1.5秒おきにポーリングし、完了時に一覧を再取得
+  const isExactScanning = !!scanStatus?.is_scanning;
+  const isContainmentScanning = !!containmentScanStatus?.is_scanning;
+  const isAnyScanning = isExactScanning || isContainmentScanning;
   useEffect(() => {
     if (!isAnyScanning) return;
-    const timer = setInterval(() => {
-      fetchDuplicateData(false);
+    const timer = setInterval(async () => {
+      try {
+        const res = await getDuplicateScanStatus();
+        const nextExact = res.exact_scan_status || null;
+        const nextContainment = res.containment_scan_status || null;
+        setScanStatus(nextExact);
+        setContainmentScanStatus(nextContainment);
+
+        if (isExactScanning && !nextExact?.is_scanning) {
+          fetchExactData(false);
+        }
+        if (isContainmentScanning && !nextContainment?.is_scanning) {
+          fetchContainmentData(false);
+        }
+      } catch (err) {
+        console.error('Failed to poll scan status:', err);
+      }
     }, 1500);
     return () => clearInterval(timer);
-  }, [isAnyScanning, fetchDuplicateData]);
+  }, [isAnyScanning, isExactScanning, isContainmentScanning, fetchExactData, fetchContainmentData]);
 
   const handleStartScan = async () => {
     try {
@@ -586,7 +640,6 @@ export default function Duplicates() {
         });
         setScanStatus(res.scan_status);
       }
-      setTimeout(() => fetchDuplicateData(false), 500);
     } catch (err) {
       alert(`スキャン開始エラー: ${err.message}`);
     }
@@ -798,7 +851,8 @@ export default function Duplicates() {
               <select
                 value={selectedLibrary}
                 onChange={(e) => {
-                  setLoading(true);
+                  setExactLoading(true);
+                  setContainmentLoading(true);
                   setSelectedLibrary(e.target.value);
                 }}
                 className="py-1.5 px-2.5 bg-zinc-800 border border-zinc-700 rounded-md text-xs md:text-sm text-zinc-200 focus:outline-none focus:ring-2 focus:ring-blue-600 max-w-36 md:max-w-52 truncate"
@@ -872,25 +926,36 @@ export default function Duplicates() {
               <div className="flex items-center justify-between text-xs text-zinc-300">
                 <span>
                   {activeTab === 'containment' ? '[切り抜き・内包] ' : ''}
-                  {activeScanStatus.target_library
-                    ? `「${activeScanStatus.target_library}」をスキャン中...`
-                    : '全ライブラリをスキャン中...'}
+                  {activeScanStatus.phase === 'matching'
+                    ? '内包ペアを照合・キャッシュ更新中...'
+                    : activeScanStatus.target_library
+                      ? `「${activeScanStatus.target_library}」をスキャン中...`
+                      : '全ライブラリをスキャン中...'}
                 </span>
                 <span className="font-mono">
-                  {activeScanStatus.current} / {activeScanStatus.total} 件 ({scanProgressPercent}%)
+                  {activeScanStatus.phase === 'matching'
+                    ? '照合中'
+                    : `${activeScanStatus.current} / ${activeScanStatus.total} 件 (${scanProgressPercent}%)`}
                 </span>
               </div>
               <div className="w-full h-1.5 bg-zinc-700 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-blue-500 transition-all duration-300"
-                  style={{ width: `${scanProgressPercent}%` }}
+                  className={`h-full bg-blue-500 transition-all duration-300 ${
+                    activeScanStatus.phase === 'matching' ? 'animate-pulse' : ''
+                  }`}
+                  style={{
+                    width:
+                      activeScanStatus.phase === 'matching'
+                        ? '100%'
+                        : `${scanProgressPercent}%`,
+                  }}
                 />
               </div>
             </div>
           )}
 
           {/* 一致度100%の一括削除バー（同一動画タブのみ表示） */}
-          {activeTab === 'exact' && !loading && exactMatchGroups.length > 0 && (
+          {activeTab === 'exact' && !exactLoading && exactMatchGroups.length > 0 && (
             <div className="bg-emerald-950/30 border border-emerald-800/50 rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs text-zinc-300">
                 一致度100%:{' '}
@@ -926,7 +991,7 @@ export default function Duplicates() {
           </div>
         )}
 
-        {loading ? (
+        {(activeTab === 'containment' ? containmentLoading : exactLoading) ? (
           <div className="py-16 text-center text-zinc-500 text-sm">
             重複動画データを読み込み中...
           </div>
