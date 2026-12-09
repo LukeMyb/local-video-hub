@@ -4,8 +4,8 @@ import { getOrCreateAnalyser, resumeAudioContext } from '../../utils/audioAnalys
 
 const SAMPLE_INTERVAL_MS = 38;
 const SILENCE_HOLD_MS = 350;
-const SOUND_DETECT_THRESHOLD = 0.004;
-const NOISE_FLOOR = 0.002;
+const SOUND_DETECT_THRESHOLD = 0.003;
+const NOISE_FLOOR = 0.0015;
 const MAX_HISTORY_SAMPLES = 160;
 
 function drawRoundedBar(ctx, x, y, width, height, radius) {
@@ -57,7 +57,9 @@ export function AudioWaveformBar({
     if (!canvas || !container) return undefined;
 
     const analyser = getOrCreateAnalyser(videoEl);
-    const dataArray = analyser ? new Uint8Array(analyser.fftSize) : null;
+    const useFloatData = Boolean(analyser && typeof analyser.getFloatTimeDomainData === 'function');
+    const floatArray = useFloatData ? new Float32Array(analyser.fftSize) : null;
+    const byteArray = analyser && !useFloatData ? new Uint8Array(analyser.fftSize) : null;
 
     const history = new Array(MAX_HISTORY_SAMPLES).fill(0);
     let pendingPeak = 0;
@@ -68,7 +70,7 @@ export function AudioWaveformBar({
     let rafId = null;
     let isDisposed = false;
     let canvasCssWidth = container.clientWidth || 120;
-    let canvasCssHeight = container.clientHeight || 28;
+    let canvasCssHeight = container.clientHeight || 40;
 
     const reportStatus = (nextStatus) => {
       if (nextStatus !== currentStatus) {
@@ -122,13 +124,13 @@ export function AudioWaveformBar({
       }
       ctx2d.stroke();
 
-      const barWidth = 2.5;
+      const barWidth = 3;
       const barGap = 1.5;
       const step = barWidth + barGap;
       const barCount = Math.max(10, Math.min(MAX_HISTORY_SAMPLES, Math.floor((canvasCssWidth + barGap) / step)));
       const totalDrawWidth = barCount * step - barGap;
       const startX = Math.max(0, canvasCssWidth - totalDrawWidth);
-      const maxHalfH = Math.max(2, midY - 2);
+      const maxHalfH = Math.max(2, midY - 1);
 
       const offset = history.length - barCount;
       for (let i = 0; i < barCount; i++) {
@@ -136,45 +138,66 @@ export function AudioWaveformBar({
         const val = isNewest ? Math.max(history[offset + i], liveLevel) : history[offset + i];
         if (val <= 0.005) continue;
 
-        const halfH = Math.max(1.5, val * maxHalfH);
-        const alpha = 0.35 + 0.65 * (i / Math.max(1, barCount - 1));
+        const halfH = Math.max(2, val * maxHalfH);
+        const alpha = 0.4 + 0.6 * (i / Math.max(1, barCount - 1));
 
-        if (val > 0.88) {
+        if (val > 0.9) {
           ctx2d.fillStyle = `rgba(251, 113, 133, ${alpha.toFixed(3)})`;
-        } else if (val > 0.68) {
+        } else if (val > 0.72) {
           ctx2d.fillStyle = `rgba(251, 191, 36, ${alpha.toFixed(3)})`;
         } else {
           ctx2d.fillStyle = `rgba(52, 211, 153, ${alpha.toFixed(3)})`;
         }
 
         const x = startX + i * step;
-        drawRoundedBar(ctx2d, x, midY - halfH, barWidth, halfH * 2, 1.25);
+        drawRoundedBar(ctx2d, x, midY - halfH, barWidth, halfH * 2, 1.5);
       }
 
       ctx2d.restore();
     };
 
     const readAudioLevel = () => {
-      if (!analyser || !dataArray) return { raw: 0, visual: 0 };
-      analyser.getByteTimeDomainData(dataArray);
+      if (!analyser) return { raw: 0, visual: 0 };
 
       let sumSq = 0;
       let peak = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        const v = (dataArray[i] - 128) / 128;
-        const abs = Math.abs(v);
-        sumSq += v * v;
-        if (abs > peak) peak = abs;
-      }
+      let sampleCount;
 
-      const rms = Math.sqrt(sumSq / dataArray.length);
-      const raw = rms * 0.7 + peak * 0.3;
-      if (raw < NOISE_FLOOR) {
+      if (floatArray) {
+        analyser.getFloatTimeDomainData(floatArray);
+        sampleCount = floatArray.length;
+        for (let i = 0; i < sampleCount; i++) {
+          const v = floatArray[i];
+          const abs = Math.abs(v);
+          sumSq += v * v;
+          if (abs > peak) peak = abs;
+        }
+      } else if (byteArray) {
+        analyser.getByteTimeDomainData(byteArray);
+        sampleCount = byteArray.length;
+        for (let i = 0; i < sampleCount; i++) {
+          const v = (byteArray[i] - 128) / 128;
+          const abs = Math.abs(v);
+          sumSq += v * v;
+          if (abs > peak) peak = abs;
+        }
+      } else {
         return { raw: 0, visual: 0 };
       }
 
-      const visual = Math.min(1, Math.pow(raw * 2.4, 0.65));
-      return { raw, visual };
+      const rms = Math.sqrt(sumSq / sampleCount);
+      const raw = rms * 0.55 + peak * 0.45;
+
+      // プレイヤー音量を下げて再生している場合でも波形が大きく視認できるよう補正
+      const volComp = Math.pow(Math.max(videoEl.volume || 0, 0.05), 0.85);
+      const compensated = raw / volComp;
+
+      if (compensated < NOISE_FLOOR) {
+        return { raw: 0, visual: 0 };
+      }
+
+      const visual = Math.min(1, Math.pow(compensated * 4.5, 0.55));
+      return { raw: compensated, visual };
     };
 
     const stopLoop = () => {
@@ -370,7 +393,7 @@ export function AudioWaveformBar({
 
   return (
     <div
-      className={`h-9 px-2 border-y flex items-center gap-1.5 transition-colors duration-200 ${statusMeta.containerClass}`}
+      className={`h-12 px-2 border-y flex items-center gap-1.5 transition-colors duration-200 ${statusMeta.containerClass}`}
     >
       {isActive && videoEl ? (
         <button
@@ -381,20 +404,20 @@ export function AudioWaveformBar({
           aria-label={isMuted ? 'ミュートを解除' : 'この動画をミュート'}
         >
           {isMuted ? (
-            <VolumeX size={14} />
+            <VolumeX size={15} />
           ) : isSoundActive ? (
-            <Volume2 size={14} />
+            <Volume2 size={15} />
           ) : (
-            <Volume1 size={14} />
+            <Volume1 size={15} />
           )}
         </button>
       ) : (
         <span className={`p-1 shrink-0 ${statusMeta.iconClass}`}>
-          <Volume1 size={14} />
+          <Volume1 size={15} />
         </span>
       )}
 
-      <div ref={containerRef} className="flex-1 min-w-0 h-7 flex items-center">
+      <div ref={containerRef} className="flex-1 min-w-0 h-10 flex items-center">
         {isActive && videoEl && !disableAnalysis ? (
           <canvas ref={canvasRef} className="w-full h-full block" />
         ) : (
