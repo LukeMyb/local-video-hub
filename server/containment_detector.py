@@ -73,9 +73,17 @@ def init_containment_db(db_path: str = DUPLICATES_DB_PATH):
                 valid_child_frames INTEGER NOT NULL,
                 match_start_sec REAL NOT NULL,
                 match_end_sec REAL NOT NULL,
+                child_match_start_sec REAL NOT NULL DEFAULT 0.0,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # 既存DB向けマイグレーション: child_match_start_sec カラムが無ければ追加
+        cursor = conn.execute("PRAGMA table_info(containment_pairs)")
+        columns = {row[1] for row in cursor.fetchall()}
+        if "child_match_start_sec" not in columns:
+            conn.execute(
+                "ALTER TABLE containment_pairs ADD COLUMN child_match_start_sec REAL NOT NULL DEFAULT 0.0"
+            )
         conn.commit()
 
 
@@ -473,15 +481,16 @@ def _verify_containment_alignment(
     child_hashes: list[int],
     best_offset: int,
     max_frame_dist: int = 10,
-) -> tuple[float, float, int, int]:
+) -> tuple[float, float, int, int, int, int]:
     """
     候補オフセット周辺(±1フレームの位相ズレ許容)で子動画の各有効フレームを親動画と精密照合する。
-    戻り値: (coverage, avg_similarity, matched_frames, valid_child_frames)
+    戻り値: (coverage, avg_similarity, matched_frames, valid_child_frames, first_matched_idx, last_matched_idx)
     """
     p_len = len(parent_hashes)
     valid_child_frames = 0
     matched_frames = 0
     total_matched_dist = 0
+    matched_indices: list[int] = []
 
     for t_c, h_c in enumerate(child_hashes):
         if h_c == 0:
@@ -504,9 +513,28 @@ def _verify_containment_alignment(
         if best_dist <= max_frame_dist:
             matched_frames += 1
             total_matched_dist += best_dist
+            matched_indices.append(t_c)
 
     if valid_child_frames == 0:
-        return 0.0, 0.0, 0, 0
+        return 0.0, 0.0, 0, 0, 0, 0
+
+    first_matched_idx = 0
+    last_matched_idx = max(0, len(child_hashes) - 1)
+    if matched_indices:
+        # 孤立した1フレームの偶然一致を避け、近傍4フレーム以内に3点以上一致する安定開始・終了位置を探す
+        first_matched_idx = matched_indices[0]
+        if len(matched_indices) >= 3:
+            for i in range(len(matched_indices) - 2):
+                if matched_indices[i + 2] - matched_indices[i] <= 4:
+                    first_matched_idx = matched_indices[i]
+                    break
+
+        last_matched_idx = matched_indices[-1]
+        if len(matched_indices) >= 3:
+            for i in range(len(matched_indices) - 1, 1, -1):
+                if matched_indices[i] - matched_indices[i - 2] <= 4:
+                    last_matched_idx = matched_indices[i]
+                    break
 
     coverage = matched_frames / valid_child_frames
     avg_similarity = (
@@ -514,7 +542,14 @@ def _verify_containment_alignment(
         if matched_frames > 0
         else 0.0
     )
-    return coverage, avg_similarity, matched_frames, valid_child_frames
+    return (
+        coverage,
+        avg_similarity,
+        matched_frames,
+        valid_child_frames,
+        first_matched_idx,
+        last_matched_idx,
+    )
 
 
 def _compute_hv_dhash_and_hsv_hist(frame: np.ndarray) -> tuple[int, int, np.ndarray]:
@@ -539,11 +574,13 @@ def _verify_containment_visual(
     child_path: str,
     start_sec: float,
     child_duration: float,
+    child_start_sec: float = 0.0,
+    match_end_sec: float | None = None,
     max_v_dist: int = 16,
     min_hist_corr: float = 0.35,
 ) -> bool:
     """
-    候補ペアに対して実フレーム3点(20%, 50%, 80%)を抽出し、
+    候補ペアに対して一致区間内の実フレーム3点(20%, 50%, 80%)を抽出し、
     縦方向64bit dHashとHSV色ヒストグラム相関で誤検出を除外する精密検証を行う。
     """
     cap_p = cv2.VideoCapture(parent_path)
@@ -557,10 +594,16 @@ def _verify_containment_visual(
     h_dists = []
     corrs = []
 
+    match_span = (
+        max(1.0, match_end_sec - start_sec)
+        if match_end_sec is not None and match_end_sec > start_sec
+        else max(1.0, child_duration - child_start_sec)
+    )
+
     try:
         for ratio in (0.20, 0.50, 0.80):
-            tc = max(0.0, child_duration * ratio)
-            tp = max(0.0, start_sec + tc)
+            tc = min(max(0.0, child_duration - 0.1), max(0.0, child_start_sec + match_span * ratio))
+            tp = max(0.0, start_sec + (tc - child_start_sec))
 
             cap_c.set(cv2.CAP_PROP_POS_MSEC, tc * 1000.0)
             rc, fc = cap_c.read()
@@ -786,7 +829,14 @@ def find_containment_pairs(
                 continue
 
             parent = items[p_idx]
-            coverage, avg_sim, matched_frames, valid_frames = _verify_containment_alignment(
+            (
+                coverage,
+                avg_sim,
+                matched_frames,
+                valid_frames,
+                first_matched_idx,
+                last_matched_idx,
+            ) = _verify_containment_alignment(
                 parent["hashes"],
                 c_hashes,
                 best_offset,
@@ -798,8 +848,24 @@ def find_containment_pairs(
                 and coverage >= min_coverage
                 and avg_sim >= min_similarity
             ):
-                start_sec = round(max(0.0, best_offset * c_interval), 1)
-                end_sec = round(min(parent["duration"], start_sec + c_dur), 1)
+                # 先頭1秒以内(<=2フレーム)から一致している通常の切り抜きは 0.0秒 開始として扱う
+                eff_first_idx = 0 if first_matched_idx <= 2 else first_matched_idx
+                # 親側開始位置が負にならないよう補正して親子の同期オフセットを維持する
+                if best_offset + eff_first_idx < 0:
+                    eff_first_idx = max(eff_first_idx, -best_offset)
+
+                offset_sec = best_offset * c_interval
+                child_start_sec = round(eff_first_idx * c_interval, 1)
+                start_sec = round(max(0.0, offset_sec + child_start_sec), 1)
+
+                if len(c_hashes) - 1 - last_matched_idx <= 2:
+                    child_end_sec = c_dur
+                else:
+                    child_end_sec = min(c_dur, (last_matched_idx + 1) * c_interval)
+                end_sec = round(
+                    min(parent["duration"], max(start_sec, offset_sec + child_end_sec)),
+                    1,
+                )
 
                 parent_tags = read_nfo_tags(parent["full_path"])
                 child_tags = read_nfo_tags(child["full_path"])
@@ -818,6 +884,7 @@ def find_containment_pairs(
                     "valid_child_frames": valid_frames,
                     "match_start_sec": start_sec,
                     "match_end_sec": end_sec,
+                    "child_match_start_sec": child_start_sec,
                     "_needs_visual_verify": (
                         (avg_sim * 100.0) < 94.0
                         or valid_frames < 15
@@ -873,6 +940,8 @@ def find_containment_pairs(
                         p["child"]["full_path"],
                         p["match_start_sec"],
                         p["child"]["duration"],
+                        p["child_match_start_sec"],
+                        p["match_end_sec"],
                     ): p
                     for p in to_verify
                 }
@@ -936,6 +1005,7 @@ def rebuild_containment_pairs_cache(
             p["valid_child_frames"],
             p["match_start_sec"],
             p["match_end_sec"],
+            p.get("child_match_start_sec", 0.0),
         )
         for p in pairs
     ]
@@ -948,8 +1018,8 @@ def rebuild_containment_pairs_cache(
                     pair_id, parent_rel_path, child_rel_path,
                     parent_library, child_library,
                     coverage, similarity, matched_frames, valid_child_frames,
-                    match_start_sec, match_end_sec, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    match_start_sec, match_end_sec, child_match_start_sec, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
             """, rows)
         conn.commit()
 
@@ -1036,6 +1106,7 @@ def get_cached_containment_pairs(
             "valid_child_frames": r["valid_child_frames"],
             "match_start_sec": r["match_start_sec"],
             "match_end_sec": r["match_end_sec"],
+            "child_match_start_sec": r.get("child_match_start_sec", 0.0) or 0.0,
             "parent": {
                 "rel_path": r["parent_rel_path"],
                 "full_path": p_full,

@@ -17,7 +17,7 @@ function ActiveVideoElement({
     primaryStreamUrl ? 'primary-cors' : 'backend-cors'
   );
   const savedAudioRef = useRef({ savedVolume, savedIsMuted });
-  const seekedOnceRef = useRef(false);
+  const metadataSeekedRef = useRef(new WeakSet());
   const metadataVolumeAppliedRef = useRef(new WeakSet());
 
   useEffect(() => {
@@ -77,9 +77,9 @@ function ActiveVideoElement({
           metadataVolumeAppliedRef.current.add(el);
           applyInitialVolume(el);
         }
-        if (initialSeekSec > 0 && !seekedOnceRef.current) {
+        if (initialSeekSec > 0 && !metadataSeekedRef.current.has(el)) {
+          metadataSeekedRef.current.add(el);
           el.currentTime = initialSeekSec;
-          seekedOnceRef.current = true;
         }
       }}
       onError={handleError}

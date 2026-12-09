@@ -40,6 +40,7 @@ export function ContainmentPairCard({
   const parentVideo = pair.parent;
   const childVideo = pair.child;
   const matchStartSec = Number(pair.match_start_sec || 0);
+  const childMatchStartSec = Number(pair.child_match_start_sec || 0);
 
   const registerVideoElement = useCallback((relPath, el) => {
     if (el) {
@@ -75,7 +76,7 @@ export function ContainmentPairCard({
         }
         if (cEl) {
           if (cEl.readyState >= 1) {
-            cEl.currentTime = 0;
+            cEl.currentTime = childMatchStartSec;
           }
           cEl.play().catch(() => {});
         }
@@ -107,7 +108,7 @@ export function ContainmentPairCard({
       pEl.play().catch(() => {});
     }
     if (cEl) {
-      cEl.currentTime = 0;
+      cEl.currentTime = childMatchStartSec;
       cEl.play().catch(() => {});
     }
     setIsPairPlaying(true);
@@ -169,6 +170,7 @@ export function ContainmentPairCard({
             <Clock size={12} className="text-zinc-400" />
             <span>
               一致区間 {formatTime(pair.match_start_sec)} 〜 {formatTime(pair.match_end_sec)}
+              {childMatchStartSec >= 1 && `（切り抜き ${formatTime(childMatchStartSec)}〜）`}
             </span>
           </span>
         </div>
@@ -179,7 +181,7 @@ export function ContainmentPairCard({
               type="button"
               onClick={handleRestartFromMatch}
               className="px-2 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-md transition-colors flex items-center gap-1"
-              title={`フル版を ${formatTime(matchStartSec)}、切り抜きを 0:00 に戻して同時再生`}
+              title={`フル版を ${formatTime(matchStartSec)}、切り抜きを ${formatTime(childMatchStartSec)} に戻して同時再生`}
             >
               <RotateCcw size={12} />
               <span className="hidden sm:inline">頭出し</span>
@@ -189,7 +191,11 @@ export function ContainmentPairCard({
             type="button"
             onClick={seekAndPlayBothFromMatch}
             className="px-2.5 py-1 text-xs font-medium bg-zinc-700 hover:bg-zinc-600 text-zinc-100 rounded-md transition-colors flex items-center gap-1.5"
-            title={`フル版の ${formatTime(matchStartSec)} と切り抜きの先頭を合わせて同時再生`}
+            title={
+              childMatchStartSec >= 1
+                ? `フル版の ${formatTime(matchStartSec)} と切り抜きの ${formatTime(childMatchStartSec)} を合わせて同時再生`
+                : `フル版の ${formatTime(matchStartSec)} と切り抜きの先頭を合わせて同時再生`
+            }
           >
             {isPairPlaying ? <Pause size={13} /> : <Play size={13} />}
             <span>{isPairPlaying ? '一括停止' : '一致箇所から同時再生'}</span>
@@ -233,11 +239,13 @@ export function ContainmentPairCard({
                 anyPlayerActive={anyPlayerActive}
                 savedVolume={savedVolume}
                 savedIsMuted={savedIsMuted}
-                initialSeekSec={isParent ? matchStartSec : 0}
+                initialSeekSec={isParent ? matchStartSec : childMatchStartSec}
                 playButtonTitle={
                   isParent
                     ? `タップして一致開始位置 (${formatTime(matchStartSec)}) から再生`
-                    : 'タップしてこの場で再生'
+                    : childMatchStartSec >= 1
+                      ? `タップして一致開始位置 (${formatTime(childMatchStartSec)}) から再生`
+                      : 'タップしてこの場で再生'
                 }
                 topLeftBadge={
                   <span

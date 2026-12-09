@@ -121,9 +121,11 @@ def main():
         child = p["child"]
         p_fav = "❤️" if parent["is_favorite"] else "  "
         c_fav = "❤️" if child["is_favorite"] else "  "
+        child_start = p.get("child_match_start_sec", 0.0) or 0.0
+        child_start_str = f" / 子開始: {format_mmss(child_start)}〜" if child_start > 0 else ""
         print(
             f"\n[内包ペア #{idx}] カバー率: {p['coverage']:.1f}% | 一致度: {p['similarity']:.1f}% "
-            f"| 一致区間: {format_mmss(p['match_start_sec'])}〜{format_mmss(p['match_end_sec'])} "
+            f"| 一致区間: {format_mmss(p['match_start_sec'])}〜{format_mmss(p['match_end_sec'])}{child_start_str} "
             f"({p['matched_frames']}/{p['valid_child_frames']}フレーム)"
         )
         print(
