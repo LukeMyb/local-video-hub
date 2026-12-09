@@ -6,13 +6,14 @@ import {
   Heart,
   Tag,
   Folder,
-  Maximize2,
   Trash2,
   Clock,
 } from 'lucide-react';
 import { getBackendVideoStreamUrl } from '../../api/backend';
 import { getImageUrl, getVideoStreamUrl } from '../../api/jellyfin';
 import { formatTime } from '../../utils/formatters';
+import { resumeAudioContext } from '../../utils/audioAnalyser';
+import { DuplicateVideoMedia } from './DuplicateVideoMedia';
 
 function formatFileSize(bytes) {
   if (!bytes && bytes !== 0) return '-';
@@ -33,35 +34,34 @@ export function ContainmentPairCard({
 }) {
   const [activePlayers, setActivePlayers] = useState({});
   const [isPairPlaying, setIsPairPlaying] = useState(false);
+  const [soundActiveMap, setSoundActiveMap] = useState({});
   const videoRefs = useRef({});
-  const parentSeekedOnceRef = useRef(false);
 
   const parentVideo = pair.parent;
   const childVideo = pair.child;
   const matchStartSec = Number(pair.match_start_sec || 0);
 
-  const applySavedVolume = useCallback(
-    (el) => {
-      if (!el) return;
-      const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-      const effectiveVol = isMobile
-        ? 1
-        : savedIsMuted
-          ? 0
-          : Math.min(Math.max(Number(savedVolume) || 0, 0), 100) / 100;
-      el.volume = effectiveVol;
-      el.muted = isMobile ? false : !!savedIsMuted;
-    },
-    [savedVolume, savedIsMuted]
-  );
+  const registerVideoElement = useCallback((relPath, el) => {
+    if (el) {
+      videoRefs.current[relPath] = el;
+    } else {
+      delete videoRefs.current[relPath];
+    }
+  }, []);
+
+  const handleSoundActiveChange = useCallback((relPath, isSoundActive) => {
+    setSoundActiveMap((prev) =>
+      prev[relPath] === isSoundActive ? prev : { ...prev, [relPath]: isSoundActive }
+    );
+  }, []);
 
   const seekAndPlayBothFromMatch = () => {
+    resumeAudioContext();
     const pPath = parentVideo.rel_path;
     const cPath = childVideo.rel_path;
     const bothMounted = !!activePlayers[pPath] && !!activePlayers[cPath];
 
     if (!bothMounted) {
-      parentSeekedOnceRef.current = false;
       setActivePlayers({ [pPath]: true, [cPath]: true });
       setIsPairPlaying(true);
       setTimeout(() => {
@@ -70,7 +70,6 @@ export function ContainmentPairCard({
         if (pEl) {
           if (pEl.readyState >= 1) {
             pEl.currentTime = matchStartSec;
-            parentSeekedOnceRef.current = true;
           }
           pEl.play().catch(() => {});
         }
@@ -100,6 +99,7 @@ export function ContainmentPairCard({
   };
 
   const handleRestartFromMatch = () => {
+    resumeAudioContext();
     const pEl = videoRefs.current[parentVideo.rel_path];
     const cEl = videoRefs.current[childVideo.rel_path];
     if (pEl) {
@@ -113,10 +113,8 @@ export function ContainmentPairCard({
     setIsPairPlaying(true);
   };
 
-  const handleEnableSinglePlayer = (relPath, isParent) => {
-    if (isParent) {
-      parentSeekedOnceRef.current = false;
-    }
+  const handleEnableSinglePlayer = (relPath) => {
+    resumeAudioContext();
     setActivePlayers((prev) => ({ ...prev, [relPath]: true }));
   };
 
@@ -133,7 +131,7 @@ export function ContainmentPairCard({
       }
     });
     videoRefs.current = {};
-    parentSeekedOnceRef.current = false;
+    setSoundActiveMap({});
     setActivePlayers({});
     setIsPairPlaying(false);
   }, []);
@@ -150,6 +148,8 @@ export function ContainmentPairCard({
 
   const bothMounted =
     !!activePlayers[parentVideo.rel_path] && !!activePlayers[childVideo.rel_path];
+  const anyPlayerActive =
+    !!activePlayers[parentVideo.rel_path] || !!activePlayers[childVideo.rel_path];
 
   return (
     <div className="bg-zinc-900/90 border border-zinc-800 rounded-xl overflow-hidden shadow-lg">
@@ -205,98 +205,56 @@ export function ContainmentPairCard({
             jellyfinMap.byRelPath.get(video.rel_path.toLowerCase()) ||
             jellyfinMap.byFileName.get(video.filename.toLowerCase());
           const thumbUrl = jfItem ? getImageUrl(jfItem) : null;
-          const streamUrl = jfItem
-            ? getVideoStreamUrl(jfItem.Id)
-            : getBackendVideoStreamUrl(video.rel_path);
+          const primaryStreamUrl = jfItem ? getVideoStreamUrl(jfItem.Id) : null;
+          const fallbackStreamUrl = getBackendVideoStreamUrl(video.rel_path);
 
           const pixels = (video.width || 0) * (video.height || 0);
           const isHigherRes = pixels > 0 && pixels === maxPixels && maxPixels > minPixels;
           const isPlayerActive = !!activePlayers[video.rel_path];
+          const isSoundActive = !!soundActiveMap[video.rel_path];
 
           return (
             <div
               key={`${role}-${video.rel_path}`}
-              className="flex flex-col bg-[#202023] border border-zinc-800 rounded-lg overflow-hidden"
+              className={`flex flex-col bg-[#202023] border rounded-lg overflow-hidden transition-[border-color,box-shadow] duration-200 ${
+                isSoundActive
+                  ? 'border-emerald-500/60 shadow-[0_0_12px_rgba(16,185,129,0.16)]'
+                  : 'border-zinc-800'
+              }`}
             >
-              {/* プレビュー / インライン動画再生枠 */}
-              <div className="relative w-full aspect-2/3 max-h-64 md:max-h-80 bg-black flex items-center justify-center overflow-hidden">
-                {/* 役割バッジ（左上） */}
-                <span
-                  className={`absolute top-1.5 left-1.5 px-2 py-0.5 text-[10px] font-bold rounded z-10 pointer-events-none ${
-                    isParent
-                      ? 'bg-blue-600/85 text-white'
-                      : 'bg-amber-600/85 text-white'
-                  }`}
-                >
-                  {label} · {formatTime(video.duration)}
-                </span>
-
-                {isPlayerActive ? (
-                  <video
-                    ref={(el) => {
-                      if (el) {
-                        videoRefs.current[video.rel_path] = el;
-                        applySavedVolume(el);
-                      }
-                    }}
-                    onLoadedMetadata={(e) => {
-                      const el = e.currentTarget;
-                      applySavedVolume(el);
-                      if (isParent && !parentSeekedOnceRef.current && matchStartSec > 0) {
-                        el.currentTime = matchStartSec;
-                        parentSeekedOnceRef.current = true;
-                      }
-                    }}
-                    src={streamUrl}
-                    poster={thumbUrl || undefined}
-                    controls
-                    playsInline
-                    autoPlay
-                    className="w-full h-full object-contain bg-black"
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleEnableSinglePlayer(video.rel_path, isParent)}
-                    className="relative w-full h-full group cursor-pointer flex items-center justify-center"
-                    title={
+              {/* プレビュー / インライン動画再生枠 + リアルタイム音声ボリューム波形バー */}
+              <DuplicateVideoMedia
+                relPath={video.rel_path}
+                filename={video.filename}
+                thumbUrl={thumbUrl}
+                primaryStreamUrl={primaryStreamUrl}
+                fallbackStreamUrl={fallbackStreamUrl}
+                isPlayerActive={isPlayerActive}
+                anyPlayerActive={anyPlayerActive}
+                savedVolume={savedVolume}
+                savedIsMuted={savedIsMuted}
+                initialSeekSec={isParent ? matchStartSec : 0}
+                playButtonTitle={
+                  isParent
+                    ? `タップして一致開始位置 (${formatTime(matchStartSec)}) から再生`
+                    : 'タップしてこの場で再生'
+                }
+                topLeftBadge={
+                  <span
+                    className={`absolute top-1.5 left-1.5 px-2 py-0.5 text-[10px] font-bold rounded z-10 pointer-events-none ${
                       isParent
-                        ? `タップして一致開始位置 (${formatTime(matchStartSec)}) から再生`
-                        : 'タップしてこの場で再生'
-                    }
+                        ? 'bg-blue-600/85 text-white'
+                        : 'bg-amber-600/85 text-white'
+                    }`}
                   >
-                    {thumbUrl ? (
-                      <img
-                        src={thumbUrl}
-                        alt={video.filename}
-                        loading="lazy"
-                        className="w-full h-full object-contain bg-black group-hover:opacity-80 transition-opacity"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-zinc-500 text-xs">
-                        プレビュー
-                      </div>
-                    )}
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/40 transition-colors">
-                      <div className="w-10 h-10 md:w-12 md:h-12 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white shadow-lg">
-                        <Play size={20} className="fill-white ml-0.5" />
-                      </div>
-                    </div>
-                  </button>
-                )}
-
-                {/* フルプレイヤーで開くボタン（右上） */}
-                {jfItem && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenFullPlayer(jfItem.Id)}
-                    className="absolute top-1.5 right-1.5 p-1.5 rounded-md bg-black/70 hover:bg-black text-zinc-200 hover:text-white border border-white/10 transition-colors z-10"
-                    title="フル画面プレイヤーで開く"
-                  >
-                    <Maximize2 size={14} />
-                  </button>
-                )}
-              </div>
+                    {label} · {formatTime(video.duration)}
+                  </span>
+                }
+                onEnableSinglePlayer={() => handleEnableSinglePlayer(video.rel_path)}
+                onOpenFullPlayer={jfItem ? () => onOpenFullPlayer(jfItem.Id) : null}
+                onRegisterVideo={registerVideoElement}
+                onSoundActiveChange={(active) => handleSoundActiveChange(video.rel_path, active)}
+              />
 
               {/* メタデータ比較欄 */}
               <div className="p-2.5 md:p-3 flex flex-col gap-1.5 text-xs flex-1">

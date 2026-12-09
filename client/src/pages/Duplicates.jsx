@@ -9,7 +9,6 @@ import {
   Heart,
   Tag,
   Folder,
-  Maximize2,
   Sparkles,
   Trash2,
   Copy,
@@ -40,8 +39,10 @@ import {
 } from '../api/jellyfin';
 import { InfoModal } from '../components/player/InfoModal';
 import { ContainmentPairCard } from '../components/duplicates/ContainmentPairCard';
+import { DuplicateVideoMedia } from '../components/duplicates/DuplicateVideoMedia';
 import { useLocalStorage } from '../hooks/useLocalStorage';
 import { formatTime } from '../utils/formatters';
+import { resumeAudioContext } from '../utils/audioAnalyser';
 
 function formatFileSize(bytes) {
   if (!bytes && bytes !== 0) return '-';
@@ -94,22 +95,22 @@ function DuplicateGroupCard({
 }) {
   const [activePlayers, setActivePlayers] = useState({});
   const [isGroupPlaying, setIsGroupPlaying] = useState(false);
+  const [soundActiveMap, setSoundActiveMap] = useState({});
   const videoRefs = useRef({});
 
-  const applySavedVolume = useCallback(
-    (el) => {
-      if (!el) return;
-      const isMobile = /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
-      const effectiveVol = isMobile
-        ? 1
-        : savedIsMuted
-          ? 0
-          : Math.min(Math.max(Number(savedVolume) || 0, 0), 100) / 100;
-      el.volume = effectiveVol;
-      el.muted = isMobile ? false : !!savedIsMuted;
-    },
-    [savedVolume, savedIsMuted]
-  );
+  const registerVideoElement = useCallback((relPath, el) => {
+    if (el) {
+      videoRefs.current[relPath] = el;
+    } else {
+      delete videoRefs.current[relPath];
+    }
+  }, []);
+
+  const handleSoundActiveChange = useCallback((relPath, isSoundActive) => {
+    setSoundActiveMap((prev) =>
+      prev[relPath] === isSoundActive ? prev : { ...prev, [relPath]: isSoundActive }
+    );
+  }, []);
 
   // グループ内での最大解像度・最大ファイルサイズを計算（優れている方をハイライトするため）
   const { maxPixels, minPixels, maxSize, minSize } = useMemo(() => {
@@ -124,6 +125,7 @@ function DuplicateGroupCard({
   }, [group.videos]);
 
   const handleToggleSimultaneousPlay = () => {
+    resumeAudioContext();
     const allRelPaths = group.videos.map((v) => v.rel_path);
     const allMounted = allRelPaths.every((p) => activePlayers[p]);
 
@@ -163,6 +165,7 @@ function DuplicateGroupCard({
   };
 
   const handleEnableSinglePlayer = (relPath) => {
+    resumeAudioContext();
     setActivePlayers((prev) => ({ ...prev, [relPath]: true }));
   };
 
@@ -179,9 +182,12 @@ function DuplicateGroupCard({
       }
     });
     videoRefs.current = {};
+    setSoundActiveMap({});
     setActivePlayers({});
     setIsGroupPlaying(false);
   }, []);
+
+  const anyPlayerActive = group.videos.some((v) => !!activePlayers[v.rel_path]);
 
   return (
     <div className="bg-zinc-900/90 border border-zinc-800 rounded-xl overflow-hidden shadow-lg">
@@ -229,9 +235,8 @@ function DuplicateGroupCard({
             jellyfinMap.byRelPath.get(video.rel_path.toLowerCase()) ||
             jellyfinMap.byFileName.get(video.filename.toLowerCase());
           const thumbUrl = jfItem ? getImageUrl(jfItem) : null;
-          const streamUrl = jfItem
-            ? getVideoStreamUrl(jfItem.Id)
-            : getBackendVideoStreamUrl(video.rel_path);
+          const primaryStreamUrl = jfItem ? getVideoStreamUrl(jfItem.Id) : null;
+          const fallbackStreamUrl = getBackendVideoStreamUrl(video.rel_path);
 
           const pixels = (video.width || 0) * (video.height || 0);
           const isHigherRes = pixels > 0 && pixels === maxPixels && maxPixels > minPixels;
@@ -240,69 +245,33 @@ function DuplicateGroupCard({
             video.file_size === maxSize &&
             maxSize - minSize > 100 * 1024; // 100KB以上の差がある場合のみハイライト
           const isPlayerActive = !!activePlayers[video.rel_path];
+          const isSoundActive = !!soundActiveMap[video.rel_path];
 
           return (
             <div
               key={video.rel_path}
-              className="flex flex-col bg-[#202023] border border-zinc-800 rounded-lg overflow-hidden"
+              className={`flex flex-col bg-[#202023] border rounded-lg overflow-hidden transition-[border-color,box-shadow] duration-200 ${
+                isSoundActive
+                  ? 'border-emerald-500/60 shadow-[0_0_12px_rgba(16,185,129,0.16)]'
+                  : 'border-zinc-800'
+              }`}
             >
-              {/* プレビュー / インライン動画再生枠 */}
-              <div className="relative w-full aspect-2/3 max-h-64 md:max-h-80 bg-black flex items-center justify-center overflow-hidden">
-                {isPlayerActive ? (
-                  <video
-                    ref={(el) => {
-                      if (el) {
-                        videoRefs.current[video.rel_path] = el;
-                        applySavedVolume(el);
-                      }
-                    }}
-                    onLoadedMetadata={(e) => applySavedVolume(e.currentTarget)}
-                    src={streamUrl}
-                    poster={thumbUrl || undefined}
-                    controls
-                    playsInline
-                    autoPlay
-                    className="w-full h-full object-contain bg-black"
-                  />
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => handleEnableSinglePlayer(video.rel_path)}
-                    className="relative w-full h-full group cursor-pointer flex items-center justify-center"
-                    title="タップしてこの場で再生"
-                  >
-                    {thumbUrl ? (
-                      <img
-                        src={thumbUrl}
-                        alt={video.filename}
-                        loading="lazy"
-                        className="w-full h-full object-contain bg-black group-hover:opacity-80 transition-opacity"
-                      />
-                    ) : (
-                      <div className="w-full h-full flex items-center justify-center bg-zinc-900 text-zinc-500 text-xs">
-                        プレビュー
-                      </div>
-                    )}
-                    <div className="absolute inset-0 flex items-center justify-center bg-black/25 group-hover:bg-black/40 transition-colors">
-                      <div className="w-10 h-10 md:w-12 md:h-12 rounded-full bg-black/70 border border-white/20 flex items-center justify-center text-white shadow-lg">
-                        <Play size={20} className="fill-white ml-0.5" />
-                      </div>
-                    </div>
-                  </button>
-                )}
-
-                {/* フルプレイヤーで開くボタン（左上） */}
-                {jfItem && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenFullPlayer(jfItem.Id)}
-                    className="absolute top-1.5 right-1.5 p-1.5 rounded-md bg-black/70 hover:bg-black text-zinc-200 hover:text-white border border-white/10 transition-colors z-10"
-                    title="フル画面プレイヤーで開く"
-                  >
-                    <Maximize2 size={14} />
-                  </button>
-                )}
-              </div>
+              {/* プレビュー / インライン動画再生枠 + リアルタイム音声ボリューム波形バー */}
+              <DuplicateVideoMedia
+                relPath={video.rel_path}
+                filename={video.filename}
+                thumbUrl={thumbUrl}
+                primaryStreamUrl={primaryStreamUrl}
+                fallbackStreamUrl={fallbackStreamUrl}
+                isPlayerActive={isPlayerActive}
+                anyPlayerActive={anyPlayerActive}
+                savedVolume={savedVolume}
+                savedIsMuted={savedIsMuted}
+                onEnableSinglePlayer={() => handleEnableSinglePlayer(video.rel_path)}
+                onOpenFullPlayer={jfItem ? () => onOpenFullPlayer(jfItem.Id) : null}
+                onRegisterVideo={registerVideoElement}
+                onSoundActiveChange={(active) => handleSoundActiveChange(video.rel_path, active)}
+              />
 
               {/* メタデータ比較欄 */}
               <div className="p-2.5 md:p-3 flex flex-col gap-1.5 text-xs flex-1">
