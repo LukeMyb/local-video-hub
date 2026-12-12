@@ -174,6 +174,12 @@ export function useVideoPlayer(id) {
     if (mediaIndex !== -1 && mediaIndex + 1 < parts.length - 1) {
       return parts[mediaIndex + 1];
     }
+    const inboxIndex = parts.findIndex(
+      (p, i) => p.toLowerCase() === 'downloads' && parts[i + 1]?.toLowerCase() === 'inbox'
+    );
+    if (inboxIndex !== -1 && inboxIndex + 1 < parts.length - 1) {
+      return parts[inboxIndex + 1];
+    }
     return parts.length >= 2 ? parts[parts.length - 2] : '';
   }, [fullVideoInfo, id]);
 
@@ -243,12 +249,40 @@ export function useVideoPlayer(id) {
     navigate('/');
   }, [afterActionBehavior, playlist, currentIndex, id, resetZoom, resetFineSeek, navigate]);
 
+  const releaseVideoStream = useCallback(async () => {
+    const el = videoRef.current;
+    if (el) {
+      try {
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }, []);
+
+  const restoreVideoStream = useCallback(() => {
+    const el = videoRef.current;
+    if (el && videoUrl) {
+      try {
+        el.src = videoUrl;
+        el.load();
+      } catch {
+        // ignore
+      }
+    }
+  }, [videoUrl]);
+
   const handleMoveVideo = useCallback(
     async (targetLibraryName) => {
       if (!fullVideoInfo?.Path || !targetLibraryName) return;
       if (!window.confirm(`この動画を「${targetLibraryName}」に移動しますか？`)) return;
 
       try {
+        // 再生中・一時停止中のストリーム接続を解放してWindowsのファイルロックを防ぐ
+        await releaseVideoStream();
         await moveVideo(fullVideoInfo.Path, targetLibraryName);
 
         // 移動完了後、Jellyfinにライブラリスキャンを要求
@@ -262,10 +296,11 @@ export function useVideoPlayer(id) {
         navigateAfterVideoAction();
       } catch (error) {
         console.error(error);
+        restoreVideoStream();
         alert(`エラー: ${error.message}`);
       }
     },
-    [fullVideoInfo, hideVideoLocally, navigateAfterVideoAction]
+    [fullVideoInfo, hideVideoLocally, navigateAfterVideoAction, releaseVideoStream, restoreVideoStream]
   );
 
   const handleTrashVideo = useCallback(async () => {
@@ -273,6 +308,7 @@ export function useVideoPlayer(id) {
     if (!window.confirm('この動画をゴミ箱に移動しますか？')) return;
     
     try {
+      await releaseVideoStream();
       await trashVideo(fullVideoInfo.Path);
       
       // 移動完了後、Jellyfinにライブラリスキャンを要求
@@ -285,15 +321,17 @@ export function useVideoPlayer(id) {
       navigateAfterVideoAction();
     } catch (error) {
       console.error(error);
+      restoreVideoStream();
       alert(`エラー: ${error.message}`);
     }
-  }, [isFavorite, fullVideoInfo, hideVideoLocally, navigateAfterVideoAction]);
+  }, [isFavorite, fullVideoInfo, hideVideoLocally, navigateAfterVideoAction, releaseVideoStream, restoreVideoStream]);
 
   const handleRestoreVideo = useCallback(async () => {
     if (!fullVideoInfo?.Path) return;
     if (!window.confirm('この動画を元の場所に復元しますか？')) return;
     
     try {
+      await releaseVideoStream();
       await restoreVideo(fullVideoInfo.Path);
       
       // 復元完了後、Jellyfinにライブラリスキャンを要求
@@ -306,9 +344,10 @@ export function useVideoPlayer(id) {
       navigateAfterVideoAction();
     } catch (error) {
       console.error(error);
+      restoreVideoStream();
       alert(`エラー: ${error.message}`);
     }
-  }, [fullVideoInfo, hideVideoLocally, navigateAfterVideoAction]);
+  }, [fullVideoInfo, hideVideoLocally, navigateAfterVideoAction, releaseVideoStream, restoreVideoStream]);
 
   useEffect(() => {
     const handleActivity = () => resetControlsTimeout();

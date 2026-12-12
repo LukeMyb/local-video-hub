@@ -200,8 +200,117 @@ class TrashRestoreRequest(BaseModel):
     video_path: str
     api_key: str
 
+import errno
+import gc
 import shutil
 from pathlib import Path
+
+def _is_within_dir(path: str, base_dir: str) -> bool:
+    """path が base_dir 配下にあるかを大文字小文字を無視して安全に判定する"""
+    norm_path = os.path.normcase(os.path.abspath(path))
+    norm_base = os.path.normcase(os.path.abspath(base_dir))
+    prefix = norm_base if norm_base.endswith(os.sep) else norm_base + os.sep
+    return norm_path.startswith(prefix)
+
+def _safe_move_file(
+    src_file: str,
+    dst_file: str,
+    max_retries: int = 12,
+    delay_sec: float = 0.25,
+    overwrite: bool = True,
+):
+    """
+    Windowsで動画ストリームのファイルハンドル解放が遅れた場合(WinError 32)に備え、
+    リトライ付きでファイル移動を行う。
+    shutil.move() は os.rename() が WinError 32 で失敗した際にもコピーへフォールバックし、
+    元ファイル削除失敗時に複製を残してしまうため使用しない。
+    """
+    move_fn = os.replace if overwrite else os.rename
+    last_err = None
+    for attempt in range(max_retries):
+        try:
+            move_fn(src_file, dst_file)
+            return
+        except FileExistsError:
+            raise HTTPException(
+                status_code=400,
+                detail=f"移動先に同名のファイルが既に存在します: {os.path.basename(dst_file)}",
+            )
+        except PermissionError as e:
+            last_err = e
+            gc.collect()
+            time.sleep(delay_sec)
+        except OSError as e:
+            # 別ドライブ／別ファイルシステム間 (EXDEV / WinError 17) の場合のみコピー＋削除
+            if e.errno == errno.EXDEV or getattr(e, "winerror", None) == 17:
+                if not overwrite and os.path.exists(dst_file):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"移動先に同名のファイルが既に存在します: {os.path.basename(dst_file)}",
+                    )
+                try:
+                    shutil.copy2(src_file, dst_file)
+                    os.unlink(src_file)
+                    return
+                except (PermissionError, OSError) as copy_err:
+                    # 元ファイル削除に失敗した場合は複製が残らないようコピー先を削除
+                    if os.path.exists(dst_file):
+                        try:
+                            os.remove(dst_file)
+                        except OSError:
+                            pass
+                    last_err = copy_err
+                    if isinstance(copy_err, PermissionError) or getattr(copy_err, "winerror", None) == 32:
+                        gc.collect()
+                        time.sleep(delay_sec)
+                        continue
+                    break
+            last_err = e
+            if getattr(e, "winerror", None) == 32:
+                gc.collect()
+                time.sleep(delay_sec)
+            else:
+                break
+
+    logger.error(f"ファイル移動に失敗しました (ロック中): {src_file} -> {dst_file} ({last_err})")
+    raise HTTPException(
+        status_code=409,
+        detail=f"ファイルが使用中のため移動できませんでした。少し待ってから再度お試しください ({os.path.basename(src_file)})",
+    )
+
+def _move_related_files(
+    video_path: str,
+    target_dir: str,
+    log_prefix: str,
+    overwrite: bool = True,
+):
+    """
+    動画本体と関連ファイル一式を移動する。
+    ロックされやすい動画本体を先に移動し、途中で失敗した場合は移動済みファイルをロールバックする。
+    """
+    related_files = get_related_files(video_path)
+    norm_video = os.path.normcase(os.path.abspath(video_path))
+    related_files.sort(
+        key=lambda f: (0 if os.path.normcase(os.path.abspath(str(f))) == norm_video else 1, f.name)
+    )
+
+    moved_pairs: list[tuple[str, str]] = []
+    try:
+        for f in related_files:
+            src_file = str(f)
+            dst_file = os.path.join(target_dir, f.name)
+            _safe_move_file(src_file, dst_file, overwrite=overwrite)
+            moved_pairs.append((src_file, dst_file))
+            logger.info(f"{log_prefix}: {src_file} -> {dst_file}")
+    except Exception:
+        for src_file, dst_file in reversed(moved_pairs):
+            try:
+                if os.path.exists(dst_file) and not os.path.exists(src_file):
+                    os.rename(dst_file, src_file)
+                    logger.info(f"Rolled back move: {dst_file} -> {src_file}")
+            except OSError as rb_err:
+                logger.error(f"ロールバックに失敗しました: {dst_file} -> {src_file} ({rb_err})")
+        raise
 
 def get_related_files(video_path: str):
     """Find related files like .nfo, .jpg, .srt that share the same base name."""
@@ -232,16 +341,21 @@ async def trash_video(request: TrashRestoreRequest):
     if not os.path.exists(video_path):
         raise HTTPException(status_code=404, detail="ファイルが見つかりません")
         
-    # パスがmediaディレクトリ以下か確認
-    if not video_path.startswith(os.path.normpath(MEDIA_DIR)):
+    # パスがmediaディレクトリまたはdownloads/inbox以下か確認
+    in_media = _is_within_dir(video_path, MEDIA_DIR)
+    in_inbox = _is_within_dir(video_path, INBOX_DIR)
+    if not in_media and not in_inbox:
         raise HTTPException(status_code=400, detail="対象ファイルがメディアディレクトリ外です")
         
     # 既にtrash以下にいるか確認
-    if video_path.startswith(os.path.normpath(TRASH_DIR)):
+    if _is_within_dir(video_path, TRASH_DIR):
         raise HTTPException(status_code=400, detail="既にゴミ箱に移動されています")
 
-    # mediaディレクトリからの相対パスを取得
-    rel_path = os.path.relpath(video_path, MEDIA_DIR)
+    # 移動先の相対パスを取得
+    if in_media:
+        rel_path = os.path.relpath(video_path, MEDIA_DIR)
+    else:
+        rel_path = os.path.join("inbox", os.path.relpath(video_path, INBOX_DIR))
     
     # 移動先パス
     target_path = os.path.join(TRASH_DIR, rel_path)
@@ -251,12 +365,7 @@ async def trash_video(request: TrashRestoreRequest):
     os.makedirs(target_dir, exist_ok=True)
     
     # 関連ファイルを探して移動
-    related_files = get_related_files(video_path)
-    for f in related_files:
-        src_file = str(f)
-        dst_file = os.path.join(target_dir, f.name)
-        shutil.move(src_file, dst_file)
-        logger.info(f"Moved to trash: {src_file} -> {dst_file}")
+    _move_related_files(video_path, target_dir, "Moved to trash", overwrite=True)
         
     return {"status": "success", "message": "ファイルをゴミ箱に移動しました", "target": target_path}
 
@@ -272,26 +381,29 @@ async def restore_video(request: TrashRestoreRequest):
         raise HTTPException(status_code=404, detail="ファイルが見つかりません")
         
     # パスがtrashディレクトリ以下か確認
-    if not video_path.startswith(os.path.normpath(TRASH_DIR)):
+    if not _is_within_dir(video_path, TRASH_DIR):
         raise HTTPException(status_code=400, detail="対象ファイルはゴミ箱にありません")
 
     # trashディレクトリからの相対パスを取得
     rel_path = os.path.relpath(video_path, TRASH_DIR)
+    rel_parts = Path(rel_path).parts
     
-    # 移動先パス (元のmedia以下)
-    target_path = os.path.join(MEDIA_DIR, rel_path)
+    # 移動先パス (inbox由来の場合はdownloads/inboxへ、それ以外は元のmedia以下へ)
+    if (
+        len(rel_parts) >= 2
+        and rel_parts[0].lower() == "inbox"
+        and not os.path.isdir(os.path.join(MEDIA_DIR, "inbox"))
+    ):
+        target_path = os.path.join(INBOX_DIR, *rel_parts[1:])
+    else:
+        target_path = os.path.join(MEDIA_DIR, rel_path)
     target_dir = os.path.dirname(target_path)
     
     # 元のディレクトリを作成
     os.makedirs(target_dir, exist_ok=True)
     
     # 関連ファイルを探して移動
-    related_files = get_related_files(video_path)
-    for f in related_files:
-        src_file = str(f)
-        dst_file = os.path.join(target_dir, f.name)
-        shutil.move(src_file, dst_file)
-        logger.info(f"Restored from trash: {src_file} -> {dst_file}")
+    _move_related_files(video_path, target_dir, "Restored from trash", overwrite=True)
         
     return {"status": "success", "message": "ファイルを元の場所に復元しました", "target": target_path}
 
@@ -311,14 +423,12 @@ async def move_video(request: MoveVideoRequest):
     if not os.path.exists(video_path):
         raise HTTPException(status_code=404, detail="ファイルが見つかりません")
 
-    # パスがmediaディレクトリ以下か確認
-    norm_media = os.path.normpath(MEDIA_DIR)
-    if not os.path.normcase(video_path).startswith(os.path.normcase(norm_media + os.sep)):
+    # パスがmediaディレクトリまたはdownloads/inbox以下か確認
+    if not _is_within_dir(video_path, MEDIA_DIR) and not _is_within_dir(video_path, INBOX_DIR):
         raise HTTPException(status_code=400, detail="対象ファイルがメディアディレクトリ外です")
 
     # trash以下でないか確認
-    norm_trash = os.path.normpath(TRASH_DIR)
-    if os.path.normcase(video_path).startswith(os.path.normcase(norm_trash + os.sep)):
+    if _is_within_dir(video_path, TRASH_DIR):
         raise HTTPException(status_code=400, detail="ゴミ箱内のファイルは移動できません")
 
     # 移動先ライブラリ名の検証（パストラバーサル防止）
@@ -333,10 +443,12 @@ async def move_video(request: MoveVideoRequest):
         raise HTTPException(status_code=400, detail="移動先ライブラリ名が不正です")
 
     target_dir = os.path.normpath(os.path.join(MEDIA_DIR, target_library))
+    if not os.path.isdir(target_dir) and target_library.lower() == "inbox" and os.path.isdir(INBOX_DIR):
+        target_dir = os.path.normpath(INBOX_DIR)
     if not os.path.isdir(target_dir):
         raise HTTPException(status_code=404, detail="移動先のライブラリフォルダが存在しません")
 
-    if os.path.normcase(os.path.dirname(video_path)) == os.path.normcase(target_dir):
+    if os.path.normcase(os.path.abspath(os.path.dirname(video_path))) == os.path.normcase(os.path.abspath(target_dir)):
         raise HTTPException(status_code=400, detail="既に同じライブラリ内に存在します")
 
     # 関連ファイルを探して同名ファイルの衝突を事前確認
@@ -347,11 +459,7 @@ async def move_video(request: MoveVideoRequest):
             raise HTTPException(status_code=400, detail=f"移動先に同名のファイルが既に存在します: {f.name}")
 
     # 関連ファイル一式を移動
-    for f in related_files:
-        src_file = str(f)
-        dst_file = os.path.join(target_dir, f.name)
-        shutil.move(src_file, dst_file)
-        logger.info(f"Moved to library ({target_library}): {src_file} -> {dst_file}")
+    _move_related_files(video_path, target_dir, f"Moved to library ({target_library})", overwrite=False)
 
     target_path = os.path.join(target_dir, os.path.basename(video_path))
     return {
@@ -691,38 +799,6 @@ def _resolve_safe_media_path(rel_or_full_path: str) -> str:
     if not os.path.exists(candidate):
         raise HTTPException(status_code=404, detail=f"ファイルが見つかりません: {os.path.basename(candidate)}")
     return candidate
-
-
-import gc
-
-
-def _safe_move_file(src_file: str, dst_file: str, max_retries: int = 12, delay_sec: float = 0.25):
-    """
-    Windowsで動画ストリームのファイルハンドル解放が遅れた場合(WinError 32)に備え、
-    リトライ付きでファイル移動を行う。
-    """
-    last_err = None
-    for attempt in range(max_retries):
-        try:
-            shutil.move(src_file, dst_file)
-            return
-        except PermissionError as e:
-            last_err = e
-            gc.collect()
-            time.sleep(delay_sec)
-        except OSError as e:
-            last_err = e
-            if getattr(e, "winerror", None) == 32:
-                gc.collect()
-                time.sleep(delay_sec)
-            else:
-                break
-
-    logger.error(f"ファイル移動に失敗しました (ロック中): {src_file} -> {dst_file} ({last_err})")
-    raise HTTPException(
-        status_code=409,
-        detail=f"ファイルが使用中のため移動できませんでした。少し待ってから再度お試しください ({os.path.basename(src_file)})",
-    )
 
 
 @app.post("/api/duplicates/resolve")
