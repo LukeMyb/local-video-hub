@@ -474,6 +474,7 @@ DATA_DIR = os.path.join(BASE_DIR, "data")
 os.makedirs(DATA_DIR, exist_ok=True)
 DB_PATH = os.path.join(DATA_DIR, "favorites.db")
 DUPLICATES_DB_PATH = os.path.join(DATA_DIR, "duplicates.db")
+WATCH_STATS_DB_PATH = os.path.join(DATA_DIR, "watch_stats.db")
 
 def init_favorites_db():
     with sqlite3.connect(DB_PATH) as conn:
@@ -522,6 +523,67 @@ async def toggle_favorite(request: FavoriteToggleRequest):
         conn.commit()
 
     return {"status": "success", "filename": filename, "is_favorite": is_favorite}
+
+
+# --- 視聴回数・視聴時間記録 API ---
+try:
+    from server.watch_stats import (
+        init_watch_stats_db,
+        record_watch_progress,
+        get_watch_stat,
+        get_all_watch_stats,
+        merge_watch_stats,
+    )
+except ImportError:
+    from watch_stats import (
+        init_watch_stats_db,
+        record_watch_progress,
+        get_watch_stat,
+        get_all_watch_stats,
+        merge_watch_stats,
+    )
+
+init_watch_stats_db(WATCH_STATS_DB_PATH)
+
+
+class WatchRecordRequest(BaseModel):
+    filename: str
+    watch_seconds: float = 0.0
+    increment_play_count: bool = False
+    api_key: str
+
+
+@app.get("/api/watch-stats")
+async def api_get_all_watch_stats():
+    stats = get_all_watch_stats(WATCH_STATS_DB_PATH)
+    return {"status": "success", "stats": stats}
+
+
+@app.get("/api/watch-stats/{filename}")
+async def api_get_watch_stat(filename: str):
+    try:
+        stat = get_watch_stat(WATCH_STATS_DB_PATH, filename)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {"status": "success", "stat": stat}
+
+
+@app.post("/api/watch-stats/record")
+async def api_record_watch_progress(request: WatchRecordRequest):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    try:
+        stat = record_watch_progress(
+            db_path=WATCH_STATS_DB_PATH,
+            filename=request.filename,
+            watch_seconds=request.watch_seconds,
+            increment_play_count=request.increment_play_count,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return {"status": "success", "stat": stat}
 
 
 # --- 重複動画検出 API (Step 2) ---
@@ -821,6 +883,7 @@ async def resolve_duplicate(request: DuplicateResolveRequest):
     trash_rel = normalize_rel_path(trash_full_path)
 
     inherited_favorite = False
+    inherited_watch_stats = False
     merged_tags_total = 0
 
     try:
@@ -842,7 +905,15 @@ async def resolve_duplicate(request: DuplicateResolveRequest):
                             inherited_favorite = True
                     conn.commit()
 
-            # 2. NFOタグの引き継ぎ
+            # 2. 視聴回数・視聴時間の引き継ぎ
+            keep_filenames = [os.path.basename(k_full) for k_full in keep_full_paths]
+            inherited_watch_stats = merge_watch_stats(
+                WATCH_STATS_DB_PATH,
+                trash_filename,
+                keep_filenames,
+            )
+
+            # 3. NFOタグの引き継ぎ
             trash_tags = read_nfo_tags(trash_full_path)
             if trash_tags:
                 for k_full in keep_full_paths:
@@ -877,6 +948,7 @@ async def resolve_duplicate(request: DuplicateResolveRequest):
         "trashed_rel_path": trash_rel,
         "target_trash_path": target_trash_path,
         "inherited_favorite": inherited_favorite,
+        "inherited_watch_stats": inherited_watch_stats,
         "merged_tags_count": merged_tags_total,
     }
 
@@ -903,6 +975,7 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
     resolved_groups = 0
     trashed_rel_paths = []
     inherited_favorites_count = 0
+    inherited_watch_stats_count = 0
     merged_tags_total = 0
     failed_items = []
 
@@ -944,7 +1017,11 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
                                 inherited_favorites_count += 1
                             conn.commit()
 
-                    # 2. NFOタグの引き継ぎ
+                    # 2. 視聴回数・視聴時間の引き継ぎ
+                    if merge_watch_stats(WATCH_STATS_DB_PATH, trash_filename, [keep_filename]):
+                        inherited_watch_stats_count += 1
+
+                    # 3. NFOタグの引き継ぎ
                     trash_tags = read_nfo_tags(trash_full)
                     if trash_tags:
                         merged_tags_total += merge_nfo_tags(trash_tags, keep_full)
@@ -984,6 +1061,7 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
         "trashed_count": len(trashed_rel_paths),
         "trashed_rel_paths": trashed_rel_paths,
         "inherited_favorites_count": inherited_favorites_count,
+        "inherited_watch_stats_count": inherited_watch_stats_count,
         "merged_tags_count": merged_tags_total,
         "failed": failed_items,
     }

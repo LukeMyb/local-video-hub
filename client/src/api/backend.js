@@ -260,3 +260,41 @@ export const getSystemStatus = async () => {
   }
   return response.json();
 };
+
+export const getWatchStats = async () => {
+  const response = await fetch(`${BACKEND_URL}/api/watch-stats`);
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '視聴統計の取得に失敗しました');
+  }
+  const data = await response.json();
+  return data.stats || {};
+};
+
+export const recordWatchProgress = async ({
+  filename,
+  watchSeconds = 0,
+  incrementPlayCount = false,
+  keepalive = false,
+}) => {
+  const response = await fetch(`${BACKEND_URL}/api/watch-stats/record`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    keepalive,
+    body: JSON.stringify({
+      filename,
+      watch_seconds: watchSeconds,
+      increment_play_count: incrementPlayCount,
+      api_key: BACKEND_API_KEY,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '視聴記録の保存に失敗しました');
+  }
+
+  return response.json();
+};

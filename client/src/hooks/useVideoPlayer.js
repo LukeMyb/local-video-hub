@@ -16,6 +16,7 @@ import {
 import { useLocalStorage } from './useLocalStorage';
 import { usePinchZoom } from './usePinchZoom';
 import { useFineSeek } from './useFineSeek';
+import { useWatchTracker } from './useWatchTracker';
 
 export function useVideoPlayer(id) {
   const navigate = useNavigate();
@@ -158,6 +159,12 @@ export function useVideoPlayer(id) {
     fullVideoInfo?.Id === id
       ? fullVideoInfo?.Path?.split(/[\\/]/).pop() || fullVideoInfo?.Name || ''
       : currentVideo?.FileName || '';
+
+  useWatchTracker({
+    videoRef,
+    videoId: id,
+    videoFileName,
+  });
 
   const videoTags = useMemo(() => {
     const rawTags =
