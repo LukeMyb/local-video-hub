@@ -30,7 +30,10 @@ function Home() {
     displayed,
     handleLoadMore,
     handleVideoClick,
+    sortBy,
     sortOrder,
+    isShuffled,
+    handleSelectSortBy,
     toggleSortOrder,
     handleShuffle,
     handleRandomPlay,
@@ -119,7 +122,10 @@ function Home() {
       
       {/* ControlBar */}
       <ControlBar 
+        sortBy={sortBy}
         sortOrder={sortOrder}
+        isShuffled={isShuffled}
+        onSelectSortBy={handleSelectSortBy}
         onToggleSortOrder={toggleSortOrder}
         onShuffle={handleShuffle}
         onRandomPlay={handleRandomPlay}

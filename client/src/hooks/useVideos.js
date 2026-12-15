@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { getVideos, getLibraries } from '../api/jellyfin';
-import { getFavorites } from '../api/backend';
+import { getFavorites, getWatchStats } from '../api/backend';
 import { useLocalStorage } from './useLocalStorage';
+
+const VALID_SORT_BY = new Set(['date', 'play_count', 'watch_time', 'last_watched']);
 
 export function useVideos() {
   const navigate = useNavigate();
@@ -14,6 +16,8 @@ export function useVideos() {
   const [searchQuery, setSearchQuery] = useLocalStorage('jellyfin_searchQuery', '');
   const [isFavoriteFilter, setIsFavoriteFilter] = useLocalStorage('jellyfin_isFavorite', false);
   const [selectedLibraryId, setSelectedLibraryId] = useLocalStorage('jellyfin_libraryId', null);
+  const [rawSortBy, setSortBy] = useLocalStorage('jellyfin_sortBy', 'date');
+  const sortBy = VALID_SORT_BY.has(rawSortBy) ? rawSortBy : 'date';
   const [sortOrder, setSortOrder] = useLocalStorage('jellyfin_sortOrder', 'desc');
   const [isShuffled, setIsShuffled] = useLocalStorage('jellyfin_isShuffled', false);
   const [shuffleSeed, setShuffleSeed] = useLocalStorage('jellyfin_shuffleSeed', 1);
@@ -78,13 +82,17 @@ export function useVideos() {
     fetchLibs();
   }, []);
 
-  // 2. 選択されたライブラリが変わるたびに動画とお気に入りを取得
+  // 2. 選択されたライブラリが変わるたびに動画・お気に入り・視聴統計を取得
   const loadVideosData = useCallback(async (libraryId) => {
-    const [data, favoriteList] = await Promise.all([
+    const [data, favoriteList, watchStatsMap] = await Promise.all([
       getVideos(libraryId),
       getFavorites().catch((err) => {
         console.error('Failed to fetch favorites:', err);
         return [];
+      }),
+      getWatchStats().catch((err) => {
+        console.error('Failed to fetch watch stats:', err);
+        return {};
       }),
     ]);
 
@@ -92,12 +100,18 @@ export function useVideos() {
     return (data.Items || []).map((video) => {
       const fileName = video.Path ? video.Path.split(/[\\/]/).pop() : '';
       const isFav = fileName ? favoriteSet.has(fileName) : false;
+      const stat = fileName ? watchStatsMap[fileName] : null;
       return {
         ...video,
         FileName: fileName,
         UserData: {
           ...video.UserData,
           IsFavorite: isFav,
+        },
+        WatchStats: {
+          playCount: stat?.play_count ?? 0,
+          totalWatchSeconds: stat?.total_watch_seconds ?? 0,
+          lastWatchedAt: stat?.last_watched_at ?? null,
         },
       };
     });
@@ -290,7 +304,61 @@ export function useVideos() {
         [filtered[i], filtered[j]] = [filtered[j], filtered[i]];
       }
     } else {
+      const compareDateDesc = (a, b) => {
+        const dateA = new Date(a.DateCreated || 0).getTime();
+        const dateB = new Date(b.DateCreated || 0).getTime();
+        return dateB - dateA;
+      };
+
       filtered.sort((a, b) => {
+        if (sortBy === 'play_count') {
+          const countA = a.WatchStats?.playCount || 0;
+          const countB = b.WatchStats?.playCount || 0;
+          if (countA !== countB) {
+            return sortOrder === 'asc' ? countA - countB : countB - countA;
+          }
+          const secA = a.WatchStats?.totalWatchSeconds || 0;
+          const secB = b.WatchStats?.totalWatchSeconds || 0;
+          if (secA !== secB) {
+            return sortOrder === 'asc' ? secA - secB : secB - secA;
+          }
+          return compareDateDesc(a, b);
+        }
+
+        if (sortBy === 'watch_time') {
+          const secA = a.WatchStats?.totalWatchSeconds || 0;
+          const secB = b.WatchStats?.totalWatchSeconds || 0;
+          if (secA !== secB) {
+            return sortOrder === 'asc' ? secA - secB : secB - secA;
+          }
+          const countA = a.WatchStats?.playCount || 0;
+          const countB = b.WatchStats?.playCount || 0;
+          if (countA !== countB) {
+            return sortOrder === 'asc' ? countA - countB : countB - countA;
+          }
+          return compareDateDesc(a, b);
+        }
+
+        if (sortBy === 'last_watched') {
+          const tsA = a.WatchStats?.lastWatchedAt ? new Date(a.WatchStats.lastWatchedAt).getTime() : null;
+          const tsB = b.WatchStats?.lastWatchedAt ? new Date(b.WatchStats.lastWatchedAt).getTime() : null;
+          if (tsA === null && tsB === null) {
+            return compareDateDesc(a, b);
+          }
+          if (tsA === null) {
+            // desc(最近見た順): 未視聴は末尾 / asc(見ていない順): 未視聴は先頭
+            return sortOrder === 'asc' ? -1 : 1;
+          }
+          if (tsB === null) {
+            return sortOrder === 'asc' ? 1 : -1;
+          }
+          if (tsA !== tsB) {
+            return sortOrder === 'asc' ? tsA - tsB : tsB - tsA;
+          }
+          return compareDateDesc(a, b);
+        }
+
+        // デフォルト: 追加日時 (date)
         const dateA = new Date(a.DateCreated || 0).getTime();
         const dateB = new Date(b.DateCreated || 0).getTime();
         return sortOrder === 'asc' ? dateA - dateB : dateB - dateA;
@@ -301,7 +369,7 @@ export function useVideos() {
       allFiltered: filtered,
       displayed: filtered.slice(0, displayCount)
     };
-  }, [videos, selectedLibraryId, excludeTrashInAll, isTrashVideo, sortOrder, isShuffled, shuffleSeed, isFavoriteFilter, displayCount, searchQuery]);
+  }, [videos, selectedLibraryId, excludeTrashInAll, isTrashVideo, sortBy, sortOrder, isShuffled, shuffleSeed, isFavoriteFilter, displayCount, searchQuery]);
 
   // --- イベントハンドラ ---
 
@@ -311,6 +379,22 @@ export function useVideos() {
     sessionStorage.setItem('jellyfin_displayCount', '100');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }, [setSearchQuery]);
+
+  const handleSelectSortBy = useCallback((nextSortBy) => {
+    if (!VALID_SORT_BY.has(nextSortBy)) return;
+    if (sortBy !== nextSortBy) {
+      setSortBy(nextSortBy);
+      setSortOrder('desc');
+      setIsShuffled(false);
+    } else if (isShuffled) {
+      setIsShuffled(false);
+    } else {
+      setSortOrder((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+    }
+    setDisplayCount(100);
+    sessionStorage.setItem('jellyfin_displayCount', '100');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, [sortBy, isShuffled, setSortBy, setSortOrder, setIsShuffled]);
 
   const toggleSortOrder = useCallback(() => {
     if (isShuffled) {
@@ -391,7 +475,10 @@ export function useVideos() {
     displayed,
     handleLoadMore,
     handleVideoClick,
+    sortBy,
     sortOrder,
+    isShuffled,
+    handleSelectSortBy,
     toggleSortOrder,
     handleShuffle,
     handleRandomPlay,
