@@ -6,6 +6,42 @@ import {
 import { formatTime } from '../../utils/formatters';
 import { getLevelBounds } from '../../hooks/useFineSeek';
 
+// iOS Safari での長押し介入・互換マウスイベント合成を防ぐため、
+// non-passive の touchstart / touchmove でデフォルト動作を抑止し Pointer Events に統一する
+function SeekBarTrack({ levelIndex, onBarStart, children }) {
+  const trackRef = useRef(null);
+
+  useEffect(() => {
+    const el = trackRef.current;
+    if (!el) return;
+
+    const preventNativeTouch = (e) => {
+      if (e.touches.length === 1 && e.cancelable) {
+        e.preventDefault();
+      }
+    };
+
+    el.addEventListener('touchstart', preventNativeTouch, { passive: false });
+    el.addEventListener('touchmove', preventNativeTouch, { passive: false });
+
+    return () => {
+      el.removeEventListener('touchstart', preventNativeTouch);
+      el.removeEventListener('touchmove', preventNativeTouch);
+    };
+  }, []);
+
+  return (
+    <div
+      ref={trackRef}
+      className="relative flex-1 flex items-center py-2.5 cursor-pointer touch-none select-none"
+      style={{ WebkitTouchCallout: 'none', WebkitUserSelect: 'none' }}
+      onPointerDown={(e) => onBarStart && onBarStart(levelIndex, e)}
+    >
+      {children}
+    </div>
+  );
+}
+
 export function Controls({
   showControls,
   isPlaying,
@@ -118,11 +154,7 @@ export function Controls({
               {formatTime(min)}
             </span>
 
-            <div
-              className="relative flex-1 flex items-center py-2.5 cursor-pointer touch-none"
-              onTouchStart={(e) => handleBarStart(index, e)}
-              onMouseDown={(e) => handleBarStart(index, e)}
-            >
+            <SeekBarTrack levelIndex={index} onBarStart={handleBarStart}>
               <input
                 type="range"
                 min={min}
@@ -143,7 +175,7 @@ export function Controls({
                   <div className="w-0.5 h-4 bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
                 </div>
               )}
-            </div>
+            </SeekBarTrack>
 
             <span className="text-zinc-400 text-xs font-mono w-11 shrink-0">
               {formatTime(max)}
@@ -158,11 +190,7 @@ export function Controls({
         onContextMenu={(e) => e.preventDefault()}
       >
         <span className="text-white text-sm font-mono">{formatTime(currentTime)}</span>
-        <div
-          className="relative flex-1 flex items-center py-2.5 cursor-pointer touch-none"
-          onTouchStart={(e) => handleBarStart && handleBarStart(-1, e)}
-          onMouseDown={(e) => handleBarStart && handleBarStart(-1, e)}
-        >
+        <SeekBarTrack levelIndex={-1} onBarStart={handleBarStart}>
           <input
             type="range"
             min={0}
@@ -183,7 +211,7 @@ export function Controls({
               <div className="w-0.5 h-3.5 bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]" />
             </div>
           )}
-        </div>
+        </SeekBarTrack>
         <span className="text-white text-sm font-mono">{formatTime(duration)}</span>
       </div>
 

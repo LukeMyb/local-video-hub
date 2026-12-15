@@ -485,7 +485,7 @@ export function useVideoPlayer(id) {
   const handlePlay = useCallback(() => setIsPlaying(true), []);
   const handlePause = useCallback(() => setIsPlaying(false), []);
   const handleTimeUpdate = useCallback(() => {
-    if (videoRef.current) {
+    if (videoRef.current && !isFineSeekActiveRef.current) {
       const t = videoRef.current.currentTime;
       setCurrentTime(t);
       updateLastPlaybackTime(t);

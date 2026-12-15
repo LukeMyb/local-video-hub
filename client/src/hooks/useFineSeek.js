@@ -49,6 +49,7 @@ export function useFineSeek({
   const lastPlaybackTimeRef = useRef(currentTime);
 
   const isPressingBarRef = useRef(false);
+  const activePointerIdRef = useRef(null);
   const activeBarElementRef = useRef(null);
   const activeLevelIndexRef = useRef(-1);
   const isHoldingSpawnedFineRef = useRef(false);
@@ -62,8 +63,8 @@ export function useFineSeek({
   const holdAnchorTimeRef = useRef(0);
 
   useEffect(() => {
-    latestTimeRef.current = currentTime;
     if (!isSeekingRef.current && !isPressingBarRef.current) {
+      latestTimeRef.current = currentTime;
       lastPlaybackTimeRef.current = currentTime;
     }
   }, [currentTime]);
@@ -158,6 +159,7 @@ export function useFineSeek({
 
   const closeFineSeek = useCallback(() => {
     clearLongPressTimer();
+    activePointerIdRef.current = null;
     isPressingBarRef.current = false;
     activeBarElementRef.current = null;
     activeLevelIndexRef.current = -1;
@@ -182,9 +184,24 @@ export function useFineSeek({
   // levelIndex: -1 = メインシークバー, 0 = 1段目の詳細シークバー, 1 = 2段目の詳細シークバー
   const handleBarStart = useCallback(
     (levelIndex, e) => {
-      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      // マウス操作は左クリックのみ受け付ける
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      // 既に別ポインタ（2本目の指など）で操作中の場合は無視する
+      if (
+        isPressingBarRef.current &&
+        activePointerIdRef.current !== null &&
+        e.pointerId !== undefined &&
+        e.pointerId !== activePointerIdRef.current
+      ) {
+        return;
+      }
+      if (e.cancelable) e.preventDefault();
+
+      const clientX = e.clientX;
+      if (typeof clientX !== 'number') return;
       const barEl = e.currentTarget;
 
+      activePointerIdRef.current = e.pointerId ?? null;
       isPressingBarRef.current = true;
       activeBarElementRef.current = barEl;
       activeLevelIndexRef.current = levelIndex;
@@ -240,7 +257,14 @@ export function useFineSeek({
   useEffect(() => {
     const handleMove = (e) => {
       if (!isPressingBarRef.current) return;
-      const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+      if (
+        activePointerIdRef.current !== null &&
+        e.pointerId !== undefined &&
+        e.pointerId !== activePointerIdRef.current
+      ) {
+        return;
+      }
+      const clientX = e.clientX;
       if (typeof clientX !== 'number') return;
       lastClientXRef.current = clientX;
 
@@ -292,9 +316,18 @@ export function useFineSeek({
       }
     };
 
-    const handleEnd = () => {
+    const handleEnd = (e) => {
       if (!isPressingBarRef.current) return;
+      if (
+        e &&
+        activePointerIdRef.current !== null &&
+        e.pointerId !== undefined &&
+        e.pointerId !== activePointerIdRef.current
+      ) {
+        return;
+      }
       clearLongPressTimer();
+      activePointerIdRef.current = null;
       isPressingBarRef.current = false;
       activeBarElementRef.current = null;
       activeLevelIndexRef.current = -1;
@@ -319,18 +352,14 @@ export function useFineSeek({
       if (onRestartControlsTimeout) onRestartControlsTimeout();
     };
 
-    window.addEventListener('touchmove', handleMove, { passive: true });
-    window.addEventListener('mousemove', handleMove);
-    window.addEventListener('touchend', handleEnd);
-    window.addEventListener('touchcancel', handleEnd);
-    window.addEventListener('mouseup', handleEnd);
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleEnd);
+    window.addEventListener('pointercancel', handleEnd);
 
     return () => {
-      window.removeEventListener('touchmove', handleMove);
-      window.removeEventListener('mousemove', handleMove);
-      window.removeEventListener('touchend', handleEnd);
-      window.removeEventListener('touchcancel', handleEnd);
-      window.removeEventListener('mouseup', handleEnd);
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleEnd);
+      window.removeEventListener('pointercancel', handleEnd);
     };
   }, [
     clearLongPressTimer,
