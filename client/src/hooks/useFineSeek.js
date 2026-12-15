@@ -52,15 +52,10 @@ export function useFineSeek({
   const activePointerIdRef = useRef(null);
   const activeBarElementRef = useRef(null);
   const activeLevelIndexRef = useRef(-1);
-  const isHoldingSpawnedFineRef = useRef(false);
-  const spawnedHalfWindowRef = useRef(30);
   const isSeekingRef = useRef(false);
   const hasDraggedRef = useRef(false);
 
   const pressStartXRef = useRef(0);
-  const lastClientXRef = useRef(0);
-  const holdAnchorXRef = useRef(0);
-  const holdAnchorTimeRef = useRef(0);
 
   useEffect(() => {
     if (!isSeekingRef.current && !isPressingBarRef.current) {
@@ -135,10 +130,6 @@ export function useFineSeek({
         if (nextHalfWindow >= parentSpan * 0.5) return;
 
         const center = latestTimeRef.current;
-        isHoldingSpawnedFineRef.current = true;
-        spawnedHalfWindowRef.current = nextHalfWindow;
-        holdAnchorXRef.current = lastClientXRef.current;
-        holdAnchorTimeRef.current = center;
 
         const keptLevels = currentLevels
           .slice(0, levelIndex + 1)
@@ -163,7 +154,6 @@ export function useFineSeek({
     isPressingBarRef.current = false;
     activeBarElementRef.current = null;
     activeLevelIndexRef.current = -1;
-    isHoldingSpawnedFineRef.current = false;
     isSeekingRef.current = false;
     hasDraggedRef.current = false;
     isFineSeekActiveRef.current = false;
@@ -206,11 +196,9 @@ export function useFineSeek({
       activeBarElementRef.current = barEl;
       activeLevelIndexRef.current = levelIndex;
       isSeekingRef.current = true;
-      isHoldingSpawnedFineRef.current = false;
       hasDraggedRef.current = false;
       isFineSeekActiveRef.current = true;
       pressStartXRef.current = clientX;
-      lastClientXRef.current = clientX;
 
       if (onKeepControlsOpen) onKeepControlsOpen();
 
@@ -266,53 +254,22 @@ export function useFineSeek({
       }
       const clientX = e.clientX;
       if (typeof clientX !== 'number') return;
-      lastClientXRef.current = clientX;
 
-      if (isHoldingSpawnedFineRef.current) {
-        const barEl = activeBarElementRef.current;
-        const dur = durationRef.current;
-        if (!barEl || !dur) return;
-        const rect = barEl.getBoundingClientRect();
-        if (rect.width <= 0) return;
+      if (!hasDraggedRef.current) {
+        if (Math.abs(clientX - pressStartXRef.current) <= 6) {
+          return;
+        }
+        hasDraggedRef.current = true;
+        clearLongPressTimer();
+      }
 
-        const deltaX = clientX - holdAnchorXRef.current;
-        const halfWindow = spawnedHalfWindowRef.current;
-        const fineSpan = halfWindow * 2;
-        const newTime = Math.min(
-          Math.max(0, holdAnchorTimeRef.current + (deltaX / rect.width) * fineSpan),
-          dur
-        );
-
+      // 長押しで詳細シークバーが出た後でも、現在操作中のバー自身の尺度で指の位置に追従してシークする
+      const barEl = activeBarElementRef.current;
+      const levelIndex = activeLevelIndexRef.current;
+      const newTime = getTimeFromClientX(barEl, levelIndex, clientX);
+      if (newTime !== null) {
         latestTimeRef.current = newTime;
         seekTo(newTime);
-
-        const topIdx = fineLevelsRef.current.length - 1;
-        if (
-          topIdx >= 0 &&
-          Math.abs(newTime - fineLevelsRef.current[topIdx].centerTime) > halfWindow * 0.85
-        ) {
-          const updated = fineLevelsRef.current.map((lvl, idx) =>
-            idx === topIdx ? { ...lvl, centerTime: newTime } : lvl
-          );
-          updateFineLevels(updated);
-        }
-      } else {
-        if (!hasDraggedRef.current) {
-          if (Math.abs(clientX - pressStartXRef.current) <= 6) {
-            return;
-          }
-          hasDraggedRef.current = true;
-          clearLongPressTimer();
-        }
-
-        // 円以外の位置からドラッグを開始した場合でも指の位置に追従してシークする
-        const barEl = activeBarElementRef.current;
-        const levelIndex = activeLevelIndexRef.current;
-        const newTime = getTimeFromClientX(barEl, levelIndex, clientX);
-        if (newTime !== null) {
-          latestTimeRef.current = newTime;
-          seekTo(newTime);
-        }
       }
     };
 
@@ -334,7 +291,6 @@ export function useFineSeek({
       hasDraggedRef.current = false;
       isSeekingRef.current = false;
       isFineSeekActiveRef.current = false;
-      isHoldingSpawnedFineRef.current = false;
 
       const releasedTime = latestTimeRef.current;
       lastPlaybackTimeRef.current = releasedTime;
@@ -374,7 +330,7 @@ export function useFineSeek({
   const handleBarChange = useCallback(
     (e) => {
       // ポインタ／タッチ操作中は handleBarStart / handleMove 側で座標から直接シークを制御する
-      if (isPressingBarRef.current || isHoldingSpawnedFineRef.current) {
+      if (isPressingBarRef.current) {
         return;
       }
       clearLongPressTimer();
