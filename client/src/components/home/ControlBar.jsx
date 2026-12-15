@@ -17,28 +17,24 @@ const SORT_OPTIONS = [
   {
     value: 'date',
     label: '追加日',
-    pillLabel: { desc: '新しい順', asc: '古い順' },
     orderLabel: { desc: '新しい順', asc: '古い順' },
     Icon: Calendar,
   },
   {
     value: 'play_count',
     label: '視聴回数',
-    pillLabel: { desc: '視聴回数', asc: '視聴回数' },
     orderLabel: { desc: '多い順', asc: '少ない順' },
     Icon: Eye,
   },
   {
     value: 'watch_time',
     label: '視聴時間',
-    pillLabel: { desc: '視聴時間', asc: '視聴時間' },
     orderLabel: { desc: '長い順', asc: '短い順' },
     Icon: Clock,
   },
   {
     value: 'last_watched',
     label: '最終視聴',
-    pillLabel: { desc: '最近見た', asc: '未視聴順' },
     orderLabel: { desc: '最近見た順', asc: '見ていない順' },
     Icon: History,
   },
@@ -62,8 +58,6 @@ export function ControlBar({
     SORT_OPTIONS.find((opt) => opt.value === sortBy) || SORT_OPTIONS[0];
   const currentDirectionLabel =
     currentOption.orderLabel[sortOrder] || currentOption.orderLabel.desc;
-  const currentPillLabel =
-    currentOption.pillLabel[sortOrder] || currentOption.pillLabel.desc;
 
   useEffect(() => {
     if (!isSortMenuOpen) return;
@@ -213,7 +207,7 @@ export function ControlBar({
               title={`並び替え項目を変更（現在: ${currentOption.label}・${currentDirectionLabel}）`}
             >
               <span className="text-sm font-medium whitespace-nowrap">
-                {currentPillLabel}
+                {currentOption.label}
               </span>
               <ChevronUp
                 size={14}
