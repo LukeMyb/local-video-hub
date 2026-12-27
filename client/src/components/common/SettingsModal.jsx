@@ -19,6 +19,10 @@ export function SettingsModal({ isOpen, onClose }) {
     'jellyfin_excludeTrashInAll',
     false
   );
+  const [verticalScrollMode, setVerticalScrollMode] = useLocalStorage(
+    'jellyfin_verticalScrollMode',
+    false
+  );
 
   useEffect(() => {
     if (isOpen) {
@@ -120,6 +124,37 @@ export function SettingsModal({ isOpen, onClose }) {
               </div>
               <p className="text-xs text-zinc-500">
                 「次の動画へ進む」を選ぶと、整理後に一覧へ戻らずプレイリストの次の動画を連続再生します。
+              </p>
+            </div>
+
+            {/* 3. ショート動画風の縦スクロール切り替え */}
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between gap-4">
+                <label
+                  htmlFor="setting-vertical-scroll"
+                  className="text-sm font-medium text-zinc-200 cursor-pointer"
+                >
+                  縦スクロールで動画を切り替え
+                </label>
+                <button
+                  id="setting-vertical-scroll"
+                  type="button"
+                  role="switch"
+                  aria-checked={!!verticalScrollMode}
+                  onClick={() => setVerticalScrollMode((prev) => !prev)}
+                  className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-blue-600 ${
+                    verticalScrollMode ? 'bg-blue-600' : 'bg-zinc-700'
+                  }`}
+                >
+                  <span
+                    className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-md ring-0 transition duration-200 ease-in-out ${
+                      verticalScrollMode ? 'translate-x-5' : 'translate-x-0'
+                    }`}
+                  />
+                </button>
+              </div>
+              <p className="text-xs text-zinc-500">
+                ONにすると、プレイヤー画面で上下スワイプやマウスホイールを使ってショート動画のように前後の動画へ切り替えられます。
               </p>
             </div>
           </section>

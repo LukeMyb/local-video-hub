@@ -448,6 +448,7 @@ export function useVideos() {
     const lightweightPlaylist = allFiltered.map(v => ({
       Id: v.Id,
       FileName: v.FileName || '',
+      ImageTags: v.ImageTags?.Primary ? { Primary: v.ImageTags.Primary } : undefined,
       UserData: { IsFavorite: v.UserData?.IsFavorite || false }
     }));
     

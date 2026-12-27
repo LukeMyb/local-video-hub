@@ -77,6 +77,14 @@ export const getImageUrl = (video) => {
   return `${API_URL}/Items/${video.Id}/Images/Primary?fillHeight=300&fillWidth=200&quality=90${tagParam}`;
 };
 
+export const getVideoPosterUrl = (video) => {
+  // アスペクト比を維持したプレビュー/ポスター画像用のURLを構築
+  if (!video?.Id) return '';
+  const tag = video.ImageTags?.Primary;
+  const tagParam = tag ? `&tag=${tag}` : '';
+  return `${API_URL}/Items/${video.Id}/Images/Primary?maxHeight=1080&quality=85${tagParam}`;
+};
+
 export const getVideoStreamUrl = (itemId) => {
   // static=true を付与してDirect Play（静的ファイル配信）を強制する
   return `${API_URL}/Videos/${itemId}/stream?api_key=${API_KEY}&static=true`;

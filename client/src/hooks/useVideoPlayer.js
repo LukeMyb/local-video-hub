@@ -37,7 +37,9 @@ export function useVideoPlayer(id) {
   const [libraryHistory] = useLocalStorage('jellyfin_libraryHistory', []);
   const [rawSkipSeconds] = useLocalStorage('jellyfin_skipSeconds', 10);
   const [afterActionBehavior] = useLocalStorage('jellyfin_afterActionBehavior', 'home');
+  const [verticalScrollMode] = useLocalStorage('jellyfin_verticalScrollMode', false);
   const skipSeconds = Number(rawSkipSeconds) || 10;
+  const [loadedVideoId, setLoadedVideoId] = useState(null);
   const [isMobile, setIsMobile] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPlaying, setIsPlaying] = useState(true);
@@ -358,11 +360,24 @@ export function useVideoPlayer(id) {
 
   useEffect(() => {
     const handleActivity = () => resetControlsTimeout();
+    const handleTouchActivity = (e) => {
+      if (verticalScrollMode && !e.target?.closest?.('[data-controls]')) {
+        return;
+      }
+      resetControlsTimeout();
+    };
+    const handleKeyActivity = (e) => {
+      if (verticalScrollMode && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+        return;
+      }
+      resetControlsTimeout();
+    };
+
     window.addEventListener('mousemove', handleActivity);
     window.addEventListener('mousedown', handleActivity);
-    window.addEventListener('keydown', handleActivity);
-    window.addEventListener('touchstart', handleActivity);
-    window.addEventListener('touchmove', handleActivity, { passive: true });
+    window.addEventListener('keydown', handleKeyActivity);
+    window.addEventListener('touchstart', handleTouchActivity);
+    window.addEventListener('touchmove', handleTouchActivity, { passive: true });
     
     resetControlsTimeout();
 
@@ -370,11 +385,11 @@ export function useVideoPlayer(id) {
       if (timeoutRef.current) clearTimeout(timeoutRef.current);
       window.removeEventListener('mousemove', handleActivity);
       window.removeEventListener('mousedown', handleActivity);
-      window.removeEventListener('keydown', handleActivity);
-      window.removeEventListener('touchstart', handleActivity);
-      window.removeEventListener('touchmove', handleActivity);
+      window.removeEventListener('keydown', handleKeyActivity);
+      window.removeEventListener('touchstart', handleTouchActivity);
+      window.removeEventListener('touchmove', handleTouchActivity);
     };
-  }, [resetControlsTimeout]);
+  }, [resetControlsTimeout, verticalScrollMode]);
 
   // --- フルスクリーン制御 ---
   useEffect(() => {
@@ -420,25 +435,43 @@ export function useVideoPlayer(id) {
     }
   }, [videoFileName, currentVideo]);
 
-  const handlePrev = useCallback(() => {
-    if (prevVideo) {
+  const hideControls = useCallback(() => {
+    if (timeoutRef.current) clearTimeout(timeoutRef.current);
+    setShowControls(false);
+    closeFineSeek();
+  }, [closeFineSeek]);
+
+  const navigateToAdjacentVideo = useCallback(
+    (targetVideo, { replace = false } = {}) => {
+      if (!targetVideo) return;
       setIsMoveModalOpen(false);
       setIsInfoModalOpen(false);
       resetZoom();
       resetFineSeek();
-      navigate(`/player/${prevVideo.Id}`, { state: { playlist } });
-    }
-  }, [prevVideo, navigate, playlist, resetZoom, resetFineSeek]);
+      navigate(`/player/${targetVideo.Id}`, { state: { playlist }, replace });
+    },
+    [navigate, playlist, resetZoom, resetFineSeek]
+  );
+
+  const handlePrev = useCallback(() => {
+    navigateToAdjacentVideo(prevVideo);
+  }, [prevVideo, navigateToAdjacentVideo]);
 
   const handleNext = useCallback(() => {
-    if (nextVideo) {
-      setIsMoveModalOpen(false);
-      setIsInfoModalOpen(false);
-      resetZoom();
-      resetFineSeek();
-      navigate(`/player/${nextVideo.Id}`, { state: { playlist } });
-    }
-  }, [nextVideo, navigate, playlist, resetZoom, resetFineSeek]);
+    navigateToAdjacentVideo(nextVideo);
+  }, [nextVideo, navigateToAdjacentVideo]);
+
+  const handleScrollPrev = useCallback(() => {
+    navigateToAdjacentVideo(prevVideo, { replace: true });
+  }, [prevVideo, navigateToAdjacentVideo]);
+
+  const handleScrollNext = useCallback(() => {
+    navigateToAdjacentVideo(nextVideo, { replace: true });
+  }, [nextVideo, navigateToAdjacentVideo]);
+
+  const handleVideoFrameReady = useCallback(() => {
+    setLoadedVideoId(id);
+  }, [id]);
 
   const handleEnded = useCallback(() => {
     if (isLoop && videoRef.current) videoRef.current.play();
@@ -563,11 +596,19 @@ export function useVideoPlayer(id) {
     toggleMute,
     prevVideo,
     nextVideo,
+    currentVideo,
+    verticalScrollMode,
+    isGestureRef,
+    isVideoReady: loadedVideoId === id,
     timeoutRef,
     resetControlsTimeout,
+    hideControls,
     handleToggleFavorite,
     handlePrev,
     handleNext,
+    handleScrollPrev,
+    handleScrollNext,
+    handleVideoFrameReady,
     handleEnded,
     toggleFullscreen,
     togglePlay,

@@ -12,6 +12,12 @@ function ActiveVideoElement({
   initialSeekSec = 0,
   onRegisterVideo,
   onMediaStateChange,
+  onVideoLoadedMetadata,
+  onVideoSeeking,
+  onVideoSeeked,
+  onVideoTimeUpdate,
+  onVideoPlay,
+  onVideoEnded,
 }) {
   const [streamMode, setStreamMode] = useState(() =>
     primaryStreamUrl ? 'primary-cors' : 'backend-cors'
@@ -77,11 +83,19 @@ function ActiveVideoElement({
           metadataVolumeAppliedRef.current.add(el);
           applyInitialVolume(el);
         }
-        if (initialSeekSec > 0 && !metadataSeekedRef.current.has(el)) {
+        if (!metadataSeekedRef.current.has(el)) {
           metadataSeekedRef.current.add(el);
-          el.currentTime = initialSeekSec;
+          const handled = onVideoLoadedMetadata?.(relPath, el, initialSeekSec);
+          if (!handled && initialSeekSec > 0) {
+            el.currentTime = initialSeekSec;
+          }
         }
       }}
+      onSeeking={(e) => onVideoSeeking?.(relPath, e.currentTarget)}
+      onSeeked={(e) => onVideoSeeked?.(relPath, e.currentTarget)}
+      onTimeUpdate={(e) => onVideoTimeUpdate?.(relPath, e.currentTarget)}
+      onPlay={(e) => onVideoPlay?.(relPath, e.currentTarget)}
+      onEnded={(e) => onVideoEnded?.(relPath, e.currentTarget)}
       onError={handleError}
       crossOrigin={crossOrigin}
       src={src}
@@ -111,6 +125,12 @@ export function DuplicateVideoMedia({
   onOpenFullPlayer,
   onRegisterVideo,
   onSoundActiveChange,
+  onVideoLoadedMetadata,
+  onVideoSeeking,
+  onVideoSeeked,
+  onVideoTimeUpdate,
+  onVideoPlay,
+  onVideoEnded,
 }) {
   const [mediaState, setMediaState] = useState({ el: null, corsAllowed: true });
 
@@ -132,6 +152,12 @@ export function DuplicateVideoMedia({
             initialSeekSec={initialSeekSec}
             onRegisterVideo={onRegisterVideo}
             onMediaStateChange={setMediaState}
+            onVideoLoadedMetadata={onVideoLoadedMetadata}
+            onVideoSeeking={onVideoSeeking}
+            onVideoSeeked={onVideoSeeked}
+            onVideoTimeUpdate={onVideoTimeUpdate}
+            onVideoPlay={onVideoPlay}
+            onVideoEnded={onVideoEnded}
           />
         ) : (
           <button

@@ -41,6 +41,7 @@ import { InfoModal } from '../components/player/InfoModal';
 import { ContainmentPairCard } from '../components/duplicates/ContainmentPairCard';
 import { DuplicateVideoMedia } from '../components/duplicates/DuplicateVideoMedia';
 import { useLocalStorage } from '../hooks/useLocalStorage';
+import { useDuplicateVideoSync } from '../hooks/useDuplicateVideoSync';
 import { formatTime } from '../utils/formatters';
 import { resumeAudioContext } from '../utils/audioAnalyser';
 
@@ -96,15 +97,32 @@ function DuplicateGroupCard({
   const [activePlayers, setActivePlayers] = useState({});
   const [isGroupPlaying, setIsGroupPlaying] = useState(false);
   const [soundActiveMap, setSoundActiveMap] = useState({});
-  const videoRefs = useRef({});
 
-  const registerVideoElement = useCallback((relPath, el) => {
-    if (el) {
-      videoRefs.current[relPath] = el;
-    } else {
-      delete videoRefs.current[relPath];
-    }
-  }, []);
+  const syncEntries = useMemo(
+    () =>
+      group.videos.map((v) => ({
+        relPath: v.rel_path,
+        anchorSec: 0,
+        duration: v.duration,
+      })),
+    [group.videos]
+  );
+
+  const {
+    videoRefs,
+    registerVideoElement,
+    clearPendingSync,
+    releaseAllVideos,
+    handleVideoLoadedMetadata,
+    handleVideoSeeking,
+    handleVideoSeeked,
+    handleVideoTimeUpdate,
+    handleVideoPlay,
+    handleVideoEnded,
+  } = useDuplicateVideoSync({
+    entries: syncEntries,
+    isSimultaneousPlaying: isGroupPlaying,
+  });
 
   const handleSoundActiveChange = useCallback((relPath, isSoundActive) => {
     setSoundActiveMap((prev) =>
@@ -126,6 +144,7 @@ function DuplicateGroupCard({
 
   const handleToggleSimultaneousPlay = () => {
     resumeAudioContext();
+    clearPendingSync();
     const allRelPaths = group.videos.map((v) => v.rel_path);
     const allMounted = allRelPaths.every((p) => activePlayers[p]);
 
@@ -170,22 +189,11 @@ function DuplicateGroupCard({
   };
 
   const releaseGroupPlayers = useCallback(() => {
-    Object.values(videoRefs.current).forEach((el) => {
-      if (el) {
-        try {
-          el.pause();
-          el.removeAttribute('src');
-          el.load();
-        } catch {
-          // ignore
-        }
-      }
-    });
-    videoRefs.current = {};
+    releaseAllVideos();
     setSoundActiveMap({});
     setActivePlayers({});
     setIsGroupPlaying(false);
-  }, []);
+  }, [releaseAllVideos]);
 
   const anyPlayerActive = group.videos.some((v) => !!activePlayers[v.rel_path]);
 
@@ -271,6 +279,12 @@ function DuplicateGroupCard({
                 onOpenFullPlayer={jfItem ? () => onOpenFullPlayer(jfItem.Id) : null}
                 onRegisterVideo={registerVideoElement}
                 onSoundActiveChange={(active) => handleSoundActiveChange(video.rel_path, active)}
+                onVideoLoadedMetadata={handleVideoLoadedMetadata}
+                onVideoSeeking={handleVideoSeeking}
+                onVideoSeeked={handleVideoSeeked}
+                onVideoTimeUpdate={handleVideoTimeUpdate}
+                onVideoPlay={handleVideoPlay}
+                onVideoEnded={handleVideoEnded}
               />
 
               {/* メタデータ比較欄 */}

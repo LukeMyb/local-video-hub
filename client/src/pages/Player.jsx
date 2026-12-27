@@ -1,10 +1,12 @@
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { ArrowLeft, Ellipsis, Forward, Info, Trash, Undo } from 'lucide-react';
 import { Controls } from '../components/player/Controls';
 import { InfoModal } from '../components/player/InfoModal';
 import { MoveModal } from '../components/player/MoveModal';
 import { useVideoPlayer } from '../hooks/useVideoPlayer';
+import { useVerticalVideoScroll } from '../hooks/useVerticalVideoScroll';
+import { getVideoPosterUrl } from '../api/jellyfin';
 
 function Player() {
   const { id } = useParams();
@@ -34,10 +36,18 @@ function Player() {
     toggleMute,
     prevVideo,
     nextVideo,
+    currentVideo,
+    verticalScrollMode,
+    isGestureRef,
+    isVideoReady,
     resetControlsTimeout,
+    hideControls,
     handleToggleFavorite,
     handlePrev,
     handleNext,
+    handleScrollPrev,
+    handleScrollNext,
+    handleVideoFrameReady,
     handleEnded,
     toggleFullscreen,
     togglePlay,
@@ -69,6 +79,24 @@ function Player() {
     fineSeek
   } = useVideoPlayer(id);
 
+  const handleVerticalScrollStart = useCallback(() => {
+    setIsMenuOpen(false);
+    hideControls();
+  }, [hideControls]);
+
+  const { trackRef } = useVerticalVideoScroll({
+    enabled: verticalScrollMode,
+    containerRef,
+    videoId: id,
+    hasPrev: !!prevVideo,
+    hasNext: !!nextVideo,
+    onPrev: handleScrollPrev,
+    onNext: handleScrollNext,
+    disabled: scale > 1 || isMoveModalOpen || isInfoModalOpen || isMenuOpen,
+    isGestureRef,
+    onScrollStart: handleVerticalScrollStart,
+  });
+
   useEffect(() => {
     if (!isMenuOpen) return;
     const handleClickOutside = (e) => {
@@ -87,7 +115,9 @@ function Player() {
   return (
     <div 
       ref={containerRef} 
-      className="fixed inset-0 z-50 w-full h-100dvh bg-black flex flex-col justify-center overflow-hidden"
+      className={`fixed inset-0 z-50 w-full h-100dvh bg-black flex flex-col justify-center overflow-hidden ${
+        verticalScrollMode ? 'overscroll-none' : ''
+      }`}
       onMouseLeave={handleContainerMouseLeave}
     >
       {/* 上部コントロールバー */}
@@ -204,28 +234,83 @@ function Player() {
         onSelectLibrary={handleMoveVideo}
       />
 
-      {/* Videoプレイヤー */}
-      <video 
-        ref={videoRef}
-        autoPlay 
-        playsInline
-        loop={isLoop}
-        onEnded={handleEnded}
-        className={`w-full h-full object-contain bg-black touch-none ${showControls ? 'cursor-pointer' : 'cursor-none'}`}
-        style={{
-          transform: `translate3d(${position.x}px, ${position.y}px, 0) scale(${scale})`,
-          transformOrigin: 'center center',
-        }}
-        src={videoUrl}
-        onMouseDown={(e) => e.stopPropagation()}
-        onClick={handleVideoClick}
-        onPlay={handlePlay}
-        onPause={handlePause}
-        onTimeUpdate={handleTimeUpdate}
-        onLoadedMetadata={handleLoadedMetadata}
+      {/* Videoプレイヤー（縦スクロールモード時は前後動画のプレビューを含めて縦にスライド） */}
+      <div
+        ref={trackRef}
+        className={`relative w-full h-full ${verticalScrollMode ? 'will-change-transform' : ''}`}
       >
-        お使いのブラウザは動画の再生をサポートしていません。
-      </video>
+        {verticalScrollMode && prevVideo && (
+          <div className="absolute inset-0 -translate-y-full bg-black flex items-center justify-center pointer-events-none">
+            <img
+              key={prevVideo.Id}
+              src={getVideoPosterUrl(prevVideo)}
+              alt=""
+              className="w-full h-full object-contain select-none"
+              draggable={false}
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
+          </div>
+        )}
+
+        <div className="relative w-full h-full">
+          <video 
+            ref={videoRef}
+            autoPlay 
+            playsInline
+            loop={isLoop}
+            onEnded={handleEnded}
+            className={`w-full h-full object-contain bg-black touch-none ${showControls ? 'cursor-pointer' : 'cursor-none'}`}
+            style={{
+              transform: `translate3d(${position.x}px, ${position.y}px, 0) scale(${scale})`,
+              transformOrigin: 'center center',
+            }}
+            src={videoUrl}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={handleVideoClick}
+            onPlay={handlePlay}
+            onPause={handlePause}
+            onTimeUpdate={handleTimeUpdate}
+            onLoadedMetadata={handleLoadedMetadata}
+            onLoadedData={handleVideoFrameReady}
+            onPlaying={handleVideoFrameReady}
+            onError={handleVideoFrameReady}
+          >
+            お使いのブラウザは動画の再生をサポートしていません。
+          </video>
+
+          {verticalScrollMode && !isVideoReady && (
+            <div className="absolute inset-0 bg-black flex items-center justify-center pointer-events-none">
+              <img
+                key={id}
+                src={getVideoPosterUrl(currentVideo || { Id: id })}
+                alt=""
+                className="w-full h-full object-contain select-none"
+                draggable={false}
+                onError={(e) => {
+                  e.currentTarget.style.display = 'none';
+                }}
+              />
+            </div>
+          )}
+        </div>
+
+        {verticalScrollMode && nextVideo && (
+          <div className="absolute inset-0 translate-y-full bg-black flex items-center justify-center pointer-events-none">
+            <img
+              key={nextVideo.Id}
+              src={getVideoPosterUrl(nextVideo)}
+              alt=""
+              className="w-full h-full object-contain select-none"
+              draggable={false}
+              onError={(e) => {
+                e.currentTarget.style.display = 'none';
+              }}
+            />
+          </div>
+        )}
+      </div>
 
       {/* カスタムコントロールUI */}
       <Controls

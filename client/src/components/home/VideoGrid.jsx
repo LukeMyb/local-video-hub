@@ -76,6 +76,7 @@ export function VideoGrid({
                   playlist: allFilteredVideos.map(v => ({ 
                     Id: v.Id, 
                     FileName: v.FileName || '',
+                    ImageTags: v.ImageTags?.Primary ? { Primary: v.ImageTags.Primary } : undefined,
                     UserData: { IsFavorite: v.UserData?.IsFavorite || false } 
                   })) 
                 }}
