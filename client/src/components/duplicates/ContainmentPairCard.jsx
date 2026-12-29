@@ -8,6 +8,7 @@ import {
   Folder,
   Trash2,
   Clock,
+  EyeOff,
 } from 'lucide-react';
 import { getBackendVideoStreamUrl } from '../../api/backend';
 import { getImageUrl, getVideoStreamUrl } from '../../api/jellyfin';
@@ -35,6 +36,8 @@ export function ContainmentPairCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolvePairVideo,
+  isIgnoring = false,
+  onIgnorePair,
   onClaimPlayback,
   onReleasePlayback,
 }) {
@@ -248,6 +251,18 @@ export function ContainmentPairCard({
         </div>
 
         <div className="flex items-center gap-1.5">
+          {onIgnorePair && (
+            <button
+              type="button"
+              disabled={isIgnoring || !!resolvingRelPath}
+              onClick={() => onIgnorePair(pair, releasePairPlayers)}
+              className="px-2 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-zinc-100 border border-zinc-700 rounded-md transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="このペアは重複ではないとして今後表示しないようにします（いつでも解除できます）"
+            >
+              <EyeOff size={12} />
+              <span>{isIgnoring ? '...' : '無視'}</span>
+            </button>
+          )}
           {bothMounted && (
             <button
               type="button"

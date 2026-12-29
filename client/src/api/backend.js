@@ -290,6 +290,73 @@ export const getDuplicateCacheStatus = async () => {
   return response.json();
 };
 
+export const getIgnoredDuplicates = async ({ mode = null, library = null } = {}) => {
+  const url = new URL(`${BACKEND_URL}/api/duplicates/ignored`);
+  if (mode) {
+    url.searchParams.append('mode', mode);
+  }
+  if (library) {
+    url.searchParams.append('library', library);
+  }
+  const response = await fetch(url.toString());
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '無視リストの取得に失敗しました');
+  }
+  return response.json();
+};
+
+export const ignoreDuplicatePair = async ({ mode, relPaths }) => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/ignore`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      mode,
+      rel_paths: relPaths,
+      api_key: BACKEND_API_KEY,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '重複ペアの無視登録に失敗しました');
+  }
+
+  return response.json();
+};
+
+export const unignoreDuplicatePair = async ({
+  id = null,
+  ids = null,
+  mode = null,
+  pathA = null,
+  pathB = null,
+} = {}) => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/unignore`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      id,
+      ids,
+      mode,
+      path_a: pathA,
+      path_b: pathB,
+      api_key: BACKEND_API_KEY,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '重複ペアの無視解除に失敗しました');
+  }
+
+  return response.json();
+};
+
 export const getSystemStatus = async () => {
   const response = await fetch(`${BACKEND_URL}/api/system/status`);
   if (!response.ok) {

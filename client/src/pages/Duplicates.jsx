@@ -20,6 +20,8 @@ import {
   Clock,
   Square,
   X,
+  EyeOff,
+  RotateCcw,
 } from 'lucide-react';
 import {
   getDuplicates,
@@ -30,6 +32,9 @@ import {
   stopContainmentScan,
   getDuplicateScanStatus,
   getDuplicateCacheStatus,
+  getIgnoredDuplicates,
+  ignoreDuplicatePair,
+  unignoreDuplicatePair,
   getBackendVideoStreamUrl,
   resolveDuplicate,
   resolveDuplicatesBatch,
@@ -97,6 +102,8 @@ function DuplicateGroupCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolveVideo,
+  isIgnoring = false,
+  onIgnoreGroup,
   onClaimPlayback,
   onReleasePlayback,
 }) {
@@ -272,7 +279,19 @@ function DuplicateGroupCard({
           )}
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
+          {onIgnoreGroup && (
+            <button
+              type="button"
+              disabled={isIgnoring || !!resolvingRelPath}
+              onClick={() => onIgnoreGroup(group, releaseGroupPlayers)}
+              className="px-2 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-300 hover:text-zinc-100 border border-zinc-700 rounded-md transition-colors flex items-center gap-1 disabled:opacity-50 disabled:cursor-not-allowed"
+              title="このグループは重複ではないとして今後表示しないようにします（いつでも解除できます）"
+            >
+              <EyeOff size={12} />
+              <span>{isIgnoring ? '...' : '無視'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={handleToggleSimultaneousPlay}
@@ -468,6 +487,11 @@ export default function Duplicates() {
   const [containmentLoading, setContainmentLoading] = useState(true);
   const [error, setError] = useState(null);
   const [stopNotice, setStopNotice] = useState(null);
+  const [ignoreNotice, setIgnoreNotice] = useState(null);
+  const [ignoredItems, setIgnoredItems] = useState([]);
+  const [isIgnoredPanelOpen, setIsIgnoredPanelOpen] = useState(false);
+  const [ignoringId, setIgnoringId] = useState(null);
+  const [unignoringId, setUnignoringId] = useState(null);
   const [isRequestingStop, setIsRequestingStop] = useState(false);
   const [resolvingRelPath, setResolvingRelPath] = useState(null);
   const [isBulkResolving, setIsBulkResolving] = useState(false);
@@ -622,15 +646,27 @@ export default function Duplicates() {
     }
   }, []);
 
+  const fetchIgnoredData = useCallback(async () => {
+    try {
+      const data = await getIgnoredDuplicates({
+        library: selectedLibrary || null,
+      });
+      setIgnoredItems(data.items || []);
+    } catch (err) {
+      console.error('Failed to fetch ignored duplicates:', err);
+    }
+  }, [selectedLibrary]);
+
   const fetchDuplicateData = useCallback(
     async (showSpinner = false) => {
       await Promise.all([
         fetchExactData(showSpinner),
         fetchContainmentData(showSpinner),
         fetchCacheStatus(),
+        fetchIgnoredData(),
       ]);
     },
-    [fetchExactData, fetchContainmentData, fetchCacheStatus]
+    [fetchExactData, fetchContainmentData, fetchCacheStatus, fetchIgnoredData]
   );
 
   // 初回マウント時にライブラリ一覧・Jellyfin全動画リスト・キャッシュ状況を取得
@@ -711,6 +747,16 @@ export default function Duplicates() {
       })
       .finally(() => {
         if (!cancelled) setContainmentLoading(false);
+      });
+
+    getIgnoredDuplicates({ library: libParam })
+      .then((ignoredData) => {
+        if (cancelled) return;
+        setIgnoredItems(ignoredData.items || []);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        console.error('Failed to fetch ignored duplicates:', err);
       });
 
     return () => {
@@ -885,6 +931,99 @@ export default function Duplicates() {
     if (!keepVideo?.rel_path) return;
     await executeSingleResolve(targetVideo, [keepVideo.rel_path], releasePairPlayers);
   };
+
+  const handleIgnoreExactGroup = async (group, releaseGroupPlayers) => {
+    if (!group?.videos || group.videos.length < 2 || ignoringId) return;
+    setIgnoringId(group.group_id);
+    try {
+      releaseGroupPlayers?.();
+      const res = await ignoreDuplicatePair({
+        mode: 'exact',
+        relPaths: group.videos.map((v) => v.rel_path),
+      });
+      const recordIds = (res.records || []).map((r) => r.id).filter(Boolean);
+      const label = group.videos.map((v) => v.filename).slice(0, 2).join(' / ');
+      setIgnoreNotice({
+        message: `同一動画の重複を無視しました（${label}${group.videos.length > 2 ? ` 他${group.videos.length - 2}本` : ''}）`,
+        recordIds,
+        mode: 'exact',
+      });
+      await Promise.all([fetchExactData(false), fetchIgnoredData()]);
+    } catch (err) {
+      console.error(err);
+      alert(`無視登録エラー: ${err.message}`);
+    } finally {
+      setIgnoringId(null);
+    }
+  };
+
+  const handleIgnoreContainmentPair = async (pair, releasePairPlayers) => {
+    if (!pair?.parent?.rel_path || !pair?.child?.rel_path || ignoringId) return;
+    setIgnoringId(pair.pair_id);
+    try {
+      releasePairPlayers?.();
+      const res = await ignoreDuplicatePair({
+        mode: 'containment',
+        relPaths: [pair.parent.rel_path, pair.child.rel_path],
+      });
+      const recordIds = (res.records || []).map((r) => r.id).filter(Boolean);
+      setIgnoreNotice({
+        message: `内包ペアを無視しました（${pair.parent.filename} ↔ ${pair.child.filename}）`,
+        recordIds,
+        mode: 'containment',
+      });
+      await Promise.all([fetchContainmentData(false), fetchIgnoredData()]);
+    } catch (err) {
+      console.error(err);
+      alert(`無視登録エラー: ${err.message}`);
+    } finally {
+      setIgnoringId(null);
+    }
+  };
+
+  const handleUndoIgnore = async () => {
+    if (!ignoreNotice?.recordIds?.length || unignoringId) return;
+    setUnignoringId('undo');
+    try {
+      await unignoreDuplicatePair({ ids: ignoreNotice.recordIds });
+      const targetMode = ignoreNotice.mode;
+      setIgnoreNotice(null);
+      await Promise.all([
+        targetMode === 'containment' ? fetchContainmentData(false) : fetchExactData(false),
+        fetchIgnoredData(),
+      ]);
+    } catch (err) {
+      console.error(err);
+      alert(`無視解除エラー: ${err.message}`);
+    } finally {
+      setUnignoringId(null);
+    }
+  };
+
+  const handleUnignoreItem = async (item) => {
+    if (!item?.id || unignoringId) return;
+    setUnignoringId(item.id);
+    try {
+      await unignoreDuplicatePair({ id: item.id });
+      if (ignoreNotice?.recordIds?.includes(item.id)) {
+        setIgnoreNotice(null);
+      }
+      await Promise.all([
+        item.mode === 'containment' ? fetchContainmentData(false) : fetchExactData(false),
+        fetchIgnoredData(),
+      ]);
+    } catch (err) {
+      console.error(err);
+      alert(`無視解除エラー: ${err.message}`);
+    } finally {
+      setUnignoringId(null);
+    }
+  };
+
+  const activeIgnoredItems = useMemo(
+    () => ignoredItems.filter((item) => item.mode === activeTab),
+    [ignoredItems, activeTab]
+  );
 
   const activeScanStatus = activeTab === 'containment' ? containmentScanStatus : scanStatus;
   const isScanning = !!activeScanStatus?.is_scanning;
@@ -1584,6 +1723,107 @@ export default function Duplicates() {
           );
         })()}
 
+        {ignoreNotice && (
+          <div className="p-3 bg-zinc-900 border border-zinc-700 rounded-lg text-xs md:text-sm text-zinc-200 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2 min-w-0">
+              <EyeOff size={15} className="text-zinc-400 shrink-0" />
+              <span className="truncate">{ignoreNotice.message}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {ignoreNotice.recordIds.length > 0 && (
+                <button
+                  type="button"
+                  onClick={handleUndoIgnore}
+                  disabled={unignoringId === 'undo'}
+                  className="px-2.5 py-1 text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-zinc-600 rounded-md transition-colors inline-flex items-center gap-1 disabled:opacity-50"
+                >
+                  <RotateCcw size={12} />
+                  <span>{unignoringId === 'undo' ? '復元中...' : '元に戻す'}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setIgnoreNotice(null)}
+                className="p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded transition-colors"
+                title="閉じる"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {activeIgnoredItems.length > 0 && (
+          <div className="bg-zinc-900/70 border border-zinc-800 rounded-xl p-3 flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-zinc-300">
+                <EyeOff size={14} className="text-zinc-400 shrink-0" />
+                <span className="font-medium">
+                  無視済みの{activeTab === 'containment' ? '内包ペア' : '同一動画ペア'}
+                </span>
+                <span className="px-1.5 py-0.5 text-[11px] font-mono rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700">
+                  {activeIgnoredItems.length}件
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsIgnoredPanelOpen((prev) => !prev)}
+                className="px-2 py-1 text-[11px] text-zinc-300 hover:text-white bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 rounded-md transition-colors inline-flex items-center gap-1"
+              >
+                <span>{isIgnoredPanelOpen ? '閉じる' : '一覧を表示'}</span>
+                {isIgnoredPanelOpen ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
+              </button>
+            </div>
+
+            {isIgnoredPanelOpen && (
+              <div className="border-t border-zinc-800 pt-2 flex flex-col gap-1.5 max-h-64 overflow-y-auto">
+                {activeIgnoredItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className="px-2.5 py-2 rounded-lg bg-zinc-950/70 border border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0 flex-1 flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-2">
+                      <span className="truncate text-zinc-200 font-mono text-[11px]" title={item.path_a}>
+                        {item.mode === 'containment' && (
+                          <span className="mr-1 px-1 py-0.5 text-[10px] font-sans rounded bg-blue-600/30 text-blue-200">
+                            フル
+                          </span>
+                        )}
+                        {item.library_a && (
+                          <span className="text-zinc-500 font-sans mr-1">[{item.library_a}]</span>
+                        )}
+                        {item.filename_a}
+                      </span>
+                      <span className="text-zinc-600 hidden sm:inline shrink-0">↔</span>
+                      <span className="truncate text-zinc-300 font-mono text-[11px]" title={item.path_b}>
+                        {item.mode === 'containment' && (
+                          <span className="mr-1 px-1 py-0.5 text-[10px] font-sans rounded bg-amber-600/30 text-amber-200">
+                            切抜
+                          </span>
+                        )}
+                        {item.library_b && (
+                          <span className="text-zinc-500 font-sans mr-1">[{item.library_b}]</span>
+                        )}
+                        {item.filename_b}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleUnignoreItem(item)}
+                      disabled={unignoringId === item.id}
+                      className="px-2 py-1 text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-zinc-700 rounded-md transition-colors inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+                      title="無視を解除して再び重複候補へ戻します"
+                    >
+                      <RotateCcw size={11} />
+                      <span>{unignoringId === item.id ? '解除中...' : '無視を解除'}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {stopNotice && (
           <div className="p-3 bg-red-950/40 border border-red-800/60 rounded-lg text-xs md:text-sm text-red-200 flex items-center justify-between gap-3">
             <span>{stopNotice}</span>
@@ -1643,6 +1883,8 @@ export default function Duplicates() {
                   }
                   onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                   onResolvePairVideo={handleResolveContainmentVideo}
+                  isIgnoring={ignoringId === pair.pair_id}
+                  onIgnorePair={handleIgnoreContainmentPair}
                   onClaimPlayback={claimCardPlayback}
                   onReleasePlayback={releaseCardPlayback}
                 />
@@ -1683,6 +1925,8 @@ export default function Duplicates() {
                 }
                 onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                 onResolveVideo={handleResolveVideo}
+                isIgnoring={ignoringId === group.group_id}
+                onIgnoreGroup={handleIgnoreExactGroup}
                 onClaimPlayback={claimCardPlayback}
                 onReleasePlayback={releaseCardPlayback}
               />

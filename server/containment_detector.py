@@ -20,6 +20,7 @@ try:
         collect_video_files_with_meta,
         _format_sqlite_utc_timestamp,
         read_nfo_tags,
+        get_ignored_pair_set,
     )
 except ImportError:
     from duplicate_detector import (
@@ -32,6 +33,7 @@ except ImportError:
         collect_video_files_with_meta,
         _format_sqlite_utc_timestamp,
         read_nfo_tags,
+        get_ignored_pair_set,
     )
 
 FFMPEG_PATH = os.path.join(BASE_DIR, "bin", "ffmpeg.exe")
@@ -1295,6 +1297,8 @@ def get_cached_containment_pairs(
     if not rows:
         return []
 
+    ignored_pairs = get_ignored_pair_set("containment", db_path)
+
     favorite_filenames: set[str] = set()
     if favorites_db_path and os.path.exists(favorites_db_path):
         try:
@@ -1307,6 +1311,8 @@ def get_cached_containment_pairs(
 
     pairs = []
     for r in rows:
+        if ignored_pairs and (r["parent_rel_path"], r["child_rel_path"]) in ignored_pairs:
+            continue
         p_full = os.path.join(MEDIA_DIR, r["parent_rel_path"].replace("/", os.sep))
         c_full = os.path.join(MEDIA_DIR, r["child_rel_path"].replace("/", os.sep))
         if not os.path.exists(p_full) or not os.path.exists(c_full):

@@ -599,6 +599,9 @@ try:
         merge_nfo_tags,
         remove_cached_video_hash,
         normalize_rel_path,
+        add_ignored_duplicate_pairs,
+        remove_ignored_duplicate_pair,
+        list_ignored_duplicate_pairs,
     )
     from server.containment_detector import (
         init_containment_db,
@@ -622,6 +625,9 @@ except ImportError:
         merge_nfo_tags,
         remove_cached_video_hash,
         normalize_rel_path,
+        add_ignored_duplicate_pairs,
+        remove_ignored_duplicate_pair,
+        list_ignored_duplicate_pairs,
     )
     from containment_detector import (
         init_containment_db,
@@ -1251,6 +1257,132 @@ async def stop_containment_scan(request: DuplicateScanStopRequest):
         "status": "stopping",
         "message": "内包型重複スキャンの停止を要求しました",
         "scan_status": containment_scan_state,
+    }
+
+
+# --- 重複ペア無視（誤検出除外）API ---
+class DuplicateIgnoreRequest(BaseModel):
+    mode: str  # "exact" | "containment"
+    rel_paths: list[str]
+    api_key: str
+
+
+class DuplicateUnignoreRequest(BaseModel):
+    id: int | None = None
+    ids: list[int] | None = None
+    mode: str | None = None
+    path_a: str | None = None
+    path_b: str | None = None
+    api_key: str
+
+
+@app.get("/api/duplicates/ignored")
+def get_ignored_duplicates(mode: str | None = None, library: str | None = None):
+    target_mode = mode.strip() if mode and mode.strip() else None
+    if target_mode is not None and target_mode not in ("exact", "containment"):
+        raise HTTPException(status_code=400, detail="mode は exact または containment を指定してください")
+    target_lib = library.strip() if library and library.strip() else None
+    items = list_ignored_duplicate_pairs(
+        mode=target_mode,
+        target_library=target_lib,
+        db_path=DUPLICATES_DB_PATH,
+    )
+    return {
+        "status": "success",
+        "total": len(items),
+        "items": items,
+    }
+
+
+@app.post("/api/duplicates/ignore")
+async def ignore_duplicate_pair(request: DuplicateIgnoreRequest):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    mode = (request.mode or "").strip()
+    if mode not in ("exact", "containment"):
+        raise HTTPException(status_code=400, detail="mode は exact または containment を指定してください")
+
+    cleaned_paths = []
+    seen = set()
+    for p in request.rel_paths:
+        norm = p.replace("\\", "/").strip().strip("/")
+        if norm and norm not in seen:
+            seen.add(norm)
+            cleaned_paths.append(norm)
+
+    if mode == "containment":
+        if len(cleaned_paths) != 2:
+            raise HTTPException(
+                status_code=400,
+                detail="内包ペアの無視には [親動画パス, 子動画パス] の2件を指定してください",
+            )
+        pairs = [(cleaned_paths[0], cleaned_paths[1])]
+    else:
+        if len(cleaned_paths) < 2:
+            raise HTTPException(
+                status_code=400,
+                detail="同一動画の無視には2件以上の動画パスを指定してください",
+            )
+        pairs = [
+            (cleaned_paths[i], cleaned_paths[j])
+            for i in range(len(cleaned_paths))
+            for j in range(i + 1, len(cleaned_paths))
+        ]
+
+    try:
+        records = add_ignored_duplicate_pairs(
+            mode=mode,
+            pairs=pairs,
+            db_path=DUPLICATES_DB_PATH,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    logger.info(f"[DuplicateIgnore] mode={mode} ignored {len(records)} pair(s): {cleaned_paths}")
+    return {
+        "status": "success",
+        "message": "重複ペアを無視リストに追加しました",
+        "mode": mode,
+        "added_count": len(records),
+        "records": records,
+    }
+
+
+@app.post("/api/duplicates/unignore")
+async def unignore_duplicate_pair(request: DuplicateUnignoreRequest):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    removed_count = 0
+    try:
+        if request.ids:
+            for item_id in request.ids:
+                if remove_ignored_duplicate_pair(pair_id=item_id, db_path=DUPLICATES_DB_PATH):
+                    removed_count += 1
+        elif request.id is not None:
+            if remove_ignored_duplicate_pair(pair_id=request.id, db_path=DUPLICATES_DB_PATH):
+                removed_count += 1
+        elif request.mode and request.path_a and request.path_b:
+            if remove_ignored_duplicate_pair(
+                mode=request.mode,
+                path_a=request.path_a,
+                path_b=request.path_b,
+                db_path=DUPLICATES_DB_PATH,
+            ):
+                removed_count += 1
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail="解除対象の id / ids または (mode, path_a, path_b) を指定してください",
+            )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    return {
+        "status": "success",
+        "message": "重複ペアの無視を解除しました" if removed_count > 0 else "対象が見つかりませんでした",
+        "removed_count": removed_count,
     }
 
 

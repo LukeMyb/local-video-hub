@@ -27,7 +27,7 @@ def normalize_rel_path(video_path: str) -> str:
 
 
 def init_duplicates_db(db_path: str = DB_PATH):
-    """重複検出用のキャッシュテーブルを初期化する"""
+    """重複検出用のキャッシュテーブルおよび無視ペアテーブルを初期化する"""
     os.makedirs(os.path.dirname(db_path), exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         conn.execute("""
@@ -45,7 +45,179 @@ def init_duplicates_db(db_path: str = DB_PATH):
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS ignored_duplicate_pairs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                mode TEXT NOT NULL,
+                path_a TEXT NOT NULL,
+                path_b TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(mode, path_a, path_b)
+            )
+        """)
         conn.commit()
+
+
+def _normalize_ignored_rel_path(rel_path: str) -> str:
+    return rel_path.replace("\\", "/").strip().strip("/")
+
+
+def _canonicalize_ignored_pair(mode: str, rel_path_a: str, rel_path_b: str) -> tuple[str, str]:
+    if mode not in ("exact", "containment"):
+        raise ValueError(f"不正なモードです: {mode}")
+    a = _normalize_ignored_rel_path(rel_path_a)
+    b = _normalize_ignored_rel_path(rel_path_b)
+    if not a or not b or a == b:
+        raise ValueError("比較対象のパスが不正です")
+    if mode == "exact":
+        return (a, b) if a < b else (b, a)
+    return (a, b)
+
+
+def add_ignored_duplicate_pairs(
+    mode: str,
+    pairs: list[tuple[str, str]],
+    db_path: str = DB_PATH,
+) -> list[dict]:
+    """
+    指定したペアを無視リストへ登録する。
+    登録済み・新規登録分を含む各ペアのレコード情報（id, mode, path_a, path_b）を返す。
+    """
+    init_duplicates_db(db_path)
+    normalized_pairs = []
+    seen = set()
+    for pa, pb in pairs:
+        canon = _canonicalize_ignored_pair(mode, pa, pb)
+        if canon not in seen:
+            seen.add(canon)
+            normalized_pairs.append(canon)
+
+    if not normalized_pairs:
+        return []
+
+    records = []
+    with sqlite3.connect(db_path) as conn:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO ignored_duplicate_pairs (mode, path_a, path_b)
+            VALUES (?, ?, ?)
+            """,
+            [(mode, pa, pb) for pa, pb in normalized_pairs],
+        )
+        conn.commit()
+        cursor = conn.cursor()
+        for pa, pb in normalized_pairs:
+            cursor.execute(
+                """
+                SELECT id, mode, path_a, path_b, created_at
+                FROM ignored_duplicate_pairs
+                WHERE mode = ? AND path_a = ? AND path_b = ?
+                """,
+                (mode, pa, pb),
+            )
+            row = cursor.fetchone()
+            if row:
+                records.append({
+                    "id": row[0],
+                    "mode": row[1],
+                    "path_a": row[2],
+                    "path_b": row[3],
+                    "created_at": _format_sqlite_utc_timestamp(row[4]),
+                })
+    return records
+
+
+def remove_ignored_duplicate_pair(
+    pair_id: int | None = None,
+    mode: str | None = None,
+    path_a: str | None = None,
+    path_b: str | None = None,
+    db_path: str = DB_PATH,
+) -> bool:
+    """無視リストから指定ペアを削除（無視解除）する。削除できた場合 True を返す。"""
+    init_duplicates_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        if pair_id is not None:
+            cursor.execute("DELETE FROM ignored_duplicate_pairs WHERE id = ?", (pair_id,))
+        elif mode and path_a and path_b:
+            canon_a, canon_b = _canonicalize_ignored_pair(mode, path_a, path_b)
+            cursor.execute(
+                "DELETE FROM ignored_duplicate_pairs WHERE mode = ? AND path_a = ? AND path_b = ?",
+                (mode, canon_a, canon_b),
+            )
+        else:
+            raise ValueError("削除対象の id または (mode, path_a, path_b) を指定してください")
+        deleted = cursor.rowcount > 0
+        conn.commit()
+    return deleted
+
+
+def get_ignored_pair_set(mode: str, db_path: str = DB_PATH) -> set[tuple[str, str]]:
+    """指定モードで無視登録されている (path_a, path_b) のセットを返す"""
+    init_duplicates_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT path_a, path_b FROM ignored_duplicate_pairs WHERE mode = ?",
+            (mode,),
+        )
+        return {(row[0], row[1]) for row in cursor.fetchall()}
+
+
+def list_ignored_duplicate_pairs(
+    mode: str | None = None,
+    target_library: str | None = None,
+    db_path: str = DB_PATH,
+) -> list[dict]:
+    """無視登録済みのペア一覧を新しい順で返す"""
+    init_duplicates_db(db_path)
+    with sqlite3.connect(db_path) as conn:
+        cursor = conn.cursor()
+        if mode in ("exact", "containment"):
+            cursor.execute(
+                """
+                SELECT id, mode, path_a, path_b, created_at
+                FROM ignored_duplicate_pairs
+                WHERE mode = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (mode,),
+            )
+        else:
+            cursor.execute(
+                """
+                SELECT id, mode, path_a, path_b, created_at
+                FROM ignored_duplicate_pairs
+                ORDER BY created_at DESC, id DESC
+                """
+            )
+        rows = cursor.fetchall()
+
+    items = []
+    for row_id, row_mode, path_a, path_b, created_at in rows:
+        parts_a = path_a.split("/")
+        parts_b = path_b.split("/")
+        lib_a = parts_a[0] if len(parts_a) > 1 else ""
+        lib_b = parts_b[0] if len(parts_b) > 1 else ""
+        if target_library and lib_a != target_library and lib_b != target_library:
+            continue
+        full_a = os.path.join(MEDIA_DIR, path_a.replace("/", os.sep))
+        full_b = os.path.join(MEDIA_DIR, path_b.replace("/", os.sep))
+        items.append({
+            "id": row_id,
+            "mode": row_mode,
+            "path_a": path_a,
+            "path_b": path_b,
+            "filename_a": parts_a[-1],
+            "filename_b": parts_b[-1],
+            "library_a": lib_a,
+            "library_b": lib_b,
+            "exists_a": os.path.exists(full_a),
+            "exists_b": os.path.exists(full_b),
+            "created_at": _format_sqlite_utc_timestamp(created_at),
+        })
+    return items
 
 
 def compute_frame_dhash_128(frame: np.ndarray) -> str:
@@ -666,10 +838,13 @@ def find_duplicate_groups(
         if rx != ry:
             parent[ry] = rx
 
+    ignored_pairs = get_ignored_pair_set("exact", db_path)
+
     # duration でソート済みなので、再生時間が近い範囲だけをスライディングウィンドウ比較
     for i in range(n):
         item_a = valid_items[i]
         dur_a = item_a["duration"]
+        rel_a = item_a["rel_path"]
 
         for j in range(i + 1, n):
             item_b = valid_items[j]
@@ -679,6 +854,13 @@ def find_duplicate_groups(
             allowed_diff = max(max_duration_diff, min(dur_a, dur_b) * 0.02)
             if (dur_b - dur_a) > allowed_diff:
                 break
+
+            # 無視リストに登録済みのペアはスキップ
+            if ignored_pairs:
+                rel_b = item_b["rel_path"]
+                pair_key = (rel_a, rel_b) if rel_a < rel_b else (rel_b, rel_a)
+                if pair_key in ignored_pairs:
+                    continue
 
             # アスペクト比が大きく異なる場合はスキップ
             if abs(item_a["aspect"] - item_b["aspect"]) > 0.08:
