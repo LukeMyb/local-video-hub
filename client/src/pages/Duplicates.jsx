@@ -448,7 +448,11 @@ function DuplicateGroupCard({
 
 export default function Duplicates() {
   const navigate = useNavigate();
-  const [activeTab, setActiveTab] = useState('exact'); // 'exact' | 'containment'
+  const [savedActiveTab, setActiveTab] = useLocalStorage(
+    'jellyfin_duplicatesActiveTab',
+    'exact'
+  ); // 'exact' | 'containment'
+  const activeTab = savedActiveTab === 'containment' ? 'containment' : 'exact';
   const [groups, setGroups] = useState([]);
   const [cachedCount, setCachedCount] = useState(0);
   const [scanStatus, setScanStatus] = useState(null);
