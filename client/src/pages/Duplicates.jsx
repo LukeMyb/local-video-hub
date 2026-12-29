@@ -18,12 +18,16 @@ import {
   ChevronUp,
   CheckCircle2,
   Clock,
+  Square,
+  X,
 } from 'lucide-react';
 import {
   getDuplicates,
   scanDuplicates,
+  stopDuplicateScan,
   getContainmentDuplicates,
   scanContainmentDuplicates,
+  stopContainmentScan,
   getDuplicateScanStatus,
   getDuplicateCacheStatus,
   getBackendVideoStreamUrl,
@@ -414,6 +418,8 @@ export default function Duplicates() {
   const [exactLoading, setExactLoading] = useState(true);
   const [containmentLoading, setContainmentLoading] = useState(true);
   const [error, setError] = useState(null);
+  const [stopNotice, setStopNotice] = useState(null);
+  const [isRequestingStop, setIsRequestingStop] = useState(false);
   const [resolvingRelPath, setResolvingRelPath] = useState(null);
   const [isBulkResolving, setIsBulkResolving] = useState(false);
   const [homeLibraryId] = useLocalStorage('jellyfin_libraryId', null);
@@ -664,10 +670,22 @@ export default function Duplicates() {
         if (isExactScanning && !nextExact?.is_scanning) {
           fetchExactData(false);
           fetchCacheStatus();
+          if (nextExact?.was_stopped) {
+            const saved = nextExact?.last_result?.processed ?? nextExact?.saved_count ?? 0;
+            setStopNotice(
+              `同一動画のスキャンを停止しました（今回保存済: ${saved.toLocaleString()}本 / 次回スキャン時に続きから再開できます）`
+            );
+          }
         }
         if (isContainmentScanning && !nextContainment?.is_scanning) {
           fetchContainmentData(false);
           fetchCacheStatus();
+          if (nextContainment?.was_stopped) {
+            const saved = nextContainment?.last_result?.processed ?? nextContainment?.saved_count ?? 0;
+            setStopNotice(
+              `切り抜き・内包スキャンを停止しました（今回保存済: ${saved.toLocaleString()}本 / 次回スキャン時に続きから再開できます）`
+            );
+          }
         }
       } catch (err) {
         console.error('Failed to poll scan status:', err);
@@ -686,6 +704,7 @@ export default function Duplicates() {
   const handleStartScan = async () => {
     try {
       setError(null);
+      setStopNotice(null);
       if (activeTab === 'containment') {
         const res = await scanContainmentDuplicates({
           library: selectedLibrary || null,
@@ -703,6 +722,31 @@ export default function Duplicates() {
       }
     } catch (err) {
       alert(`スキャン開始エラー: ${err.message}`);
+    }
+  };
+
+  const handleStopScan = async () => {
+    const currentStatus = activeTab === 'containment' ? containmentScanStatus : scanStatus;
+    if (!currentStatus?.is_scanning || currentStatus?.is_stopping || isRequestingStop) return;
+
+    setIsRequestingStop(true);
+    try {
+      setError(null);
+      if (activeTab === 'containment') {
+        const res = await stopContainmentScan();
+        if (res.scan_status) {
+          setContainmentScanStatus(res.scan_status);
+        }
+      } else {
+        const res = await stopDuplicateScan();
+        if (res.scan_status) {
+          setScanStatus(res.scan_status);
+        }
+      }
+    } catch (err) {
+      alert(`スキャン停止エラー: ${err.message}`);
+    } finally {
+      setIsRequestingStop(false);
     }
   };
 
@@ -779,6 +823,7 @@ export default function Duplicates() {
 
   const activeScanStatus = activeTab === 'containment' ? containmentScanStatus : scanStatus;
   const isScanning = !!activeScanStatus?.is_scanning;
+  const isStopping = !!activeScanStatus?.is_stopping || isRequestingStop;
   const scanProgressPercent =
     isScanning && activeScanStatus?.total > 0
       ? Math.round((activeScanStatus.current / activeScanStatus.total) * 100)
@@ -985,33 +1030,49 @@ export default function Duplicates() {
                 ))}
               </select>
 
-              <button
-                type="button"
-                onClick={handleStartScan}
-                disabled={isScanning}
-                className={`px-3 py-1.5 rounded-md text-xs md:text-sm font-medium flex items-center gap-1.5 transition-colors ${
-                  isScanning
-                    ? 'bg-blue-600/40 text-blue-200 cursor-not-allowed'
-                    : 'bg-blue-600 hover:bg-blue-500 text-white'
-                }`}
-                title={
-                  activeTab === 'containment'
-                    ? scopedCacheStats?.pending_count > 0
-                      ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のタイムラインハッシュを抽出します`
-                      : '新規・未キャッシュ動画の0.5秒間隔タイムラインハッシュを抽出します'
-                    : scopedCacheStats?.pending_count > 0
-                      ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のハッシュを計算します`
-                      : '新規・未キャッシュの動画のハッシュを計算します'
-                }
-              >
-                <RefreshCw size={15} className={isScanning ? 'animate-spin' : ''} />
-                <span>{isScanning ? 'スキャン中...' : 'スキャン'}</span>
-                {!isScanning && scopedCacheStats && scopedCacheStats.pending_count > 0 && (
-                  <span className="px-1.5 py-0.2 text-[10px] font-mono font-semibold rounded-full bg-amber-400/20 text-amber-200 border border-amber-300/30">
-                    +{scopedCacheStats.pending_count.toLocaleString()}
-                  </span>
-                )}
-              </button>
+              {isScanning ? (
+                <button
+                  type="button"
+                  onClick={handleStopScan}
+                  disabled={isStopping}
+                  className={`px-3 py-1.5 rounded-md text-xs md:text-sm font-medium flex items-center gap-1.5 transition-colors ${
+                    isStopping
+                      ? 'bg-red-900/50 text-red-200 border border-red-800/60 cursor-wait'
+                      : 'bg-red-600 hover:bg-red-500 text-white'
+                  }`}
+                  title="実行中のスキャンを停止します（処理済みのキャッシュは保存されます）"
+                >
+                  {isStopping ? (
+                    <RefreshCw size={14} className="animate-spin" />
+                  ) : (
+                    <Square size={13} className="fill-current" />
+                  )}
+                  <span>{isStopping ? '停止中...' : '停止'}</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleStartScan}
+                  className="px-3 py-1.5 rounded-md text-xs md:text-sm font-medium flex items-center gap-1.5 transition-colors bg-blue-600 hover:bg-blue-500 text-white"
+                  title={
+                    activeTab === 'containment'
+                      ? scopedCacheStats?.pending_count > 0
+                        ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のタイムラインハッシュを抽出します`
+                        : '新規・未キャッシュ動画の0.5秒間隔タイムラインハッシュを抽出します'
+                      : scopedCacheStats?.pending_count > 0
+                        ? `未キャッシュ・更新要の${scopedCacheStats.pending_count.toLocaleString()}本のハッシュを計算します`
+                        : '新規・未キャッシュの動画のハッシュを計算します'
+                  }
+                >
+                  <RefreshCw size={15} />
+                  <span>スキャン</span>
+                  {scopedCacheStats && scopedCacheStats.pending_count > 0 && (
+                    <span className="px-1.5 py-0.2 text-[10px] font-mono font-semibold rounded-full bg-amber-400/20 text-amber-200 border border-amber-300/30">
+                      +{scopedCacheStats.pending_count.toLocaleString()}
+                    </span>
+                  )}
+                </button>
+              )}
             </div>
           </div>
 
@@ -1081,14 +1142,18 @@ export default function Duplicates() {
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                   <span className="text-zinc-200 font-medium">
                     {activeTab === 'containment' ? '[切り抜き・内包] ' : '[同一動画] '}
-                    {isMatching
-                      ? '内包ペアを照合・キャッシュ更新中...'
-                      : activeScanStatus.target_library
-                        ? `「${activeScanStatus.target_library}」をスキャン中...`
-                        : '全ライブラリをスキャン中...'}
+                    {isStopping
+                      ? 'スキャンを停止中...（処理済みキャッシュを保存しています）'
+                      : isMatching
+                        ? '内包ペアを照合・キャッシュ更新中...'
+                        : activeScanStatus.target_library
+                          ? `「${activeScanStatus.target_library}」をスキャン中...`
+                          : '全ライブラリをスキャン中...'}
                   </span>
                   <span className="font-mono text-zinc-200">
-                    {isMatching ? (
+                    {isStopping ? (
+                      <span className="text-red-300">停止処理中...</span>
+                    ) : isMatching ? (
                       '照合中...'
                     ) : etaText ? (
                       <>
@@ -1453,6 +1518,20 @@ export default function Duplicates() {
             </div>
           );
         })()}
+
+        {stopNotice && (
+          <div className="p-3 bg-red-950/40 border border-red-800/60 rounded-lg text-xs md:text-sm text-red-200 flex items-center justify-between gap-3">
+            <span>{stopNotice}</span>
+            <button
+              type="button"
+              onClick={() => setStopNotice(null)}
+              className="p-1 text-red-300/80 hover:text-red-100 hover:bg-red-900/40 rounded transition-colors shrink-0"
+              title="閉じる"
+            >
+              <X size={15} />
+            </button>
+          </div>
+        )}
 
         {error && (
           <div className="p-4 bg-red-950/50 border border-red-800/80 rounded-lg text-sm text-red-200">

@@ -2,10 +2,11 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import cv2
 import numpy as np
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from tqdm import tqdm
 
 try:
@@ -229,15 +230,68 @@ def _get_video_header_meta(video_path: str) -> tuple[float, int, int] | None:
         cap.release()
 
 
+class _ActiveProcessRegistry:
+    """実行中の FFmpeg サブプロセスを追跡し、停止要求時に一括終了するためのレジストリ"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._procs: set[subprocess.Popen] = set()
+        self._stopping = False
+
+    def register(self, proc: subprocess.Popen) -> bool:
+        """プロセスを登録する。既に停止中の場合は登録せず False を返す。"""
+        with self._lock:
+            if self._stopping:
+                return False
+            self._procs.add(proc)
+            return True
+
+    def unregister(self, proc: subprocess.Popen):
+        with self._lock:
+            self._procs.discard(proc)
+
+    def terminate_all(self, force_kill: bool = False):
+        with self._lock:
+            self._stopping = True
+            targets = list(self._procs)
+        for proc in targets:
+            try:
+                if proc.poll() is None:
+                    if force_kill:
+                        proc.kill()
+                    else:
+                        proc.terminate()
+            except OSError:
+                pass
+
+
+def _terminate_process_safely(proc: subprocess.Popen):
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
+    except OSError:
+        pass
+
+
 def extract_timeline_hashes(
     video_path: str,
     interval_sec: float = DEFAULT_INTERVAL_SEC,
+    stop_event: threading.Event | None = None,
+    process_registry: _ActiveProcessRegistry | None = None,
 ) -> dict | None:
     """
-    FFmpegパイプを使って定間隔(デフォルト1秒ごと)のフレームを9x8グレースケールで一括抽出し、
+    FFmpegパイプを使って定間隔(デフォルト0.5秒ごと)のフレームを9x8グレースケールで一括抽出し、
     64bit dHash配列(uint64 BLOB)を生成する。
     単色フレームは予約値 0 として格納する。
     """
+    if stop_event is not None and stop_event.is_set():
+        return None
+
     try:
         stat = os.stat(video_path)
     except OSError:
@@ -247,6 +301,9 @@ def extract_timeline_hashes(
     if meta is None:
         return None
     duration, width, height = meta
+
+    if stop_event is not None and stop_event.is_set():
+        return None
 
     ffmpeg_exe = FFMPEG_PATH if os.path.exists(FFMPEG_PATH) else "ffmpeg"
     fps_expr = f"fps={1.0 / interval_sec:.6g}"
@@ -264,18 +321,42 @@ def extract_timeline_hashes(
     ]
 
     creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+    proc: subprocess.Popen | None = None
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             creationflags=creationflags,
-            timeout=120,
         )
-    except Exception:
-        return None
+        if process_registry is not None:
+            if not process_registry.register(proc):
+                _terminate_process_safely(proc)
+                return None
+        if stop_event is not None and stop_event.is_set():
+            _terminate_process_safely(proc)
+            return None
 
-    raw = proc.stdout
+        raw, _ = proc.communicate(timeout=120)
+    except subprocess.TimeoutExpired:
+        if proc is not None:
+            try:
+                proc.kill()
+                proc.communicate()
+            except Exception:
+                pass
+        return None
+    except Exception:
+        if proc is not None:
+            _terminate_process_safely(proc)
+        return None
+    finally:
+        if proc is not None and process_registry is not None:
+            process_registry.unregister(proc)
+
+    # 停止要求によって中断された出力は不完全なため破棄する
+    if stop_event is not None and stop_event.is_set():
+        return None
     frame_bytes = 9 * 8  # 72 bytes per frame
     n_frames = len(raw) // frame_bytes
     if n_frames <= 0:
@@ -340,9 +421,11 @@ def scan_and_cache_timelines(
     max_workers: int = 4,
     show_progress: bool = True,
     progress_callback=None,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """
     mediaディレクトリ内の動画を走査し、未キャッシュ・更新済みの動画のタイムラインハッシュを保存する。
+    stop_event がセットされた場合は実行中の FFmpeg プロセスを即座に終了し、完了済み分のみ保存する。
     """
     init_containment_db(db_path)
     video_files = collect_video_files(target_dir)
@@ -361,6 +444,8 @@ def scan_and_cache_timelines(
     skipped_count = 0
 
     for vpath in video_files:
+        if stop_event is not None and stop_event.is_set():
+            break
         rel_path = normalize_rel_path(vpath)
         current_rel_paths.add(rel_path)
         try:
@@ -380,9 +465,12 @@ def scan_and_cache_timelines(
 
         to_process.append(vpath)
 
-    # MEDIA_DIR全体のスキャン時のみ、存在しなくなったファイルのキャッシュを削除
+    # MEDIA_DIR全体のスキャン時かつ停止されていない場合のみ、存在しなくなったファイルのキャッシュを削除
     removed_count = 0
-    if os.path.normcase(os.path.abspath(target_dir)) == os.path.normcase(os.path.abspath(MEDIA_DIR)):
+    if (
+        not (stop_event is not None and stop_event.is_set())
+        and os.path.normcase(os.path.abspath(target_dir)) == os.path.normcase(os.path.abspath(MEDIA_DIR))
+    ):
         stale_paths = set(cached_map.keys()) - current_rel_paths
         if stale_paths:
             with sqlite3.connect(db_path) as conn:
@@ -412,7 +500,7 @@ def scan_and_cache_timelines(
 
     _emit_progress(0)
 
-    if to_process:
+    if to_process and not (stop_event is not None and stop_event.is_set()):
         pbar = tqdm(
             total=total_to_process,
             desc="タイムライン抽出中",
@@ -421,13 +509,44 @@ def scan_and_cache_timelines(
             dynamic_ncols=True,
         )
         done_so_far = 0
+        process_registry = _ActiveProcessRegistry()
+        executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_path = {
-                    executor.submit(extract_timeline_hashes, vp, interval_sec): vp
-                    for vp in to_process
-                }
-                for future in as_completed(future_to_path):
+            next_idx = 0
+            pending = set()
+            terminate_sent_count = 0
+
+            while next_idx < total_to_process and len(pending) < max_workers:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                pending.add(
+                    executor.submit(
+                        extract_timeline_hashes,
+                        to_process[next_idx],
+                        interval_sec,
+                        stop_event,
+                        process_registry,
+                    )
+                )
+                next_idx += 1
+
+            while pending:
+                done_futures, pending = wait(
+                    pending,
+                    timeout=0.2,
+                    return_when=FIRST_COMPLETED,
+                )
+                is_stopping = stop_event is not None and stop_event.is_set()
+
+                if is_stopping:
+                    # 実行中の FFmpeg を即座に終了させ、応答しない場合は kill に切り替える
+                    process_registry.terminate_all(force_kill=(terminate_sent_count >= 5))
+                    terminate_sent_count += 1
+                    for fut in list(pending):
+                        if fut.cancel():
+                            pending.discard(fut)
+
+                for future in done_futures:
                     try:
                         sig = future.result()
                         if sig is not None:
@@ -445,21 +564,46 @@ def scan_and_cache_timelines(
                                 sig["hashes_blob"],
                             ))
                             processed_count += 1
-                        else:
+                            done_so_far += 1
+                            pbar.update(1)
+                        elif not is_stopping:
                             error_count += 1
+                            done_so_far += 1
+                            pbar.update(1)
                     except Exception:
-                        error_count += 1
-
-                    done_so_far += 1
-                    pbar.update(1)
+                        if not is_stopping:
+                            error_count += 1
+                            done_so_far += 1
+                            pbar.update(1)
 
                     if len(batch_rows) >= 20:
                         _save_timeline_batch(db_path, batch_rows)
                         saved_in_run += len(batch_rows)
                         batch_rows.clear()
 
+                if done_futures:
                     _emit_progress(done_so_far)
+
+                if is_stopping:
+                    continue
+
+                while next_idx < total_to_process and len(pending) < max_workers:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    pending.add(
+                        executor.submit(
+                            extract_timeline_hashes,
+                            to_process[next_idx],
+                            interval_sec,
+                            stop_event,
+                            process_registry,
+                        )
+                    )
+                    next_idx += 1
         finally:
+            if stop_event is not None and stop_event.is_set():
+                process_registry.terminate_all(force_kill=True)
+            executor.shutdown(wait=True, cancel_futures=True)
             pbar.close()
             if batch_rows:
                 _save_timeline_batch(db_path, batch_rows)
@@ -473,6 +617,7 @@ def scan_and_cache_timelines(
         "skipped_cached": skipped_count,
         "removed_stale": removed_count,
         "errors": error_count,
+        "stopped": bool(stop_event is not None and stop_event.is_set()),
     }
 
 
@@ -578,11 +723,15 @@ def _verify_containment_visual(
     match_end_sec: float | None = None,
     max_v_dist: int = 16,
     min_hist_corr: float = 0.35,
+    stop_event: threading.Event | None = None,
 ) -> bool:
     """
     候補ペアに対して一致区間内の実フレーム3点(20%, 50%, 80%)を抽出し、
     縦方向64bit dHashとHSV色ヒストグラム相関で誤検出を除外する精密検証を行う。
     """
+    if stop_event is not None and stop_event.is_set():
+        return False
+
     cap_p = cv2.VideoCapture(parent_path)
     cap_c = cv2.VideoCapture(child_path)
     if not cap_p.isOpened() or not cap_c.isOpened():
@@ -602,6 +751,8 @@ def _verify_containment_visual(
 
     try:
         for ratio in (0.20, 0.50, 0.80):
+            if stop_event is not None and stop_event.is_set():
+                return False
             tc = min(max(0.0, child_duration - 0.1), max(0.0, child_start_sec + match_span * ratio))
             tp = max(0.0, start_sec + (tc - child_start_sec))
 
@@ -676,10 +827,14 @@ def find_containment_pairs(
     min_similarity: float = 0.88,
     max_vote_dist: int = 8,
     max_verify_dist: int = 10,
+    stop_event: threading.Event | None = None,
 ) -> list[dict]:
     """
     キャッシュされたタイムラインハッシュから「親動画(長尺)が子動画(切り抜き)を内包するペア」を検出する。
     """
+    if stop_event is not None and stop_event.is_set():
+        return []
+
     init_containment_db(db_path)
 
     with sqlite3.connect(db_path) as conn:
@@ -739,6 +894,8 @@ def find_containment_pairs(
 
     # 2. 各動画(child)について、より長い動画(parent)に対するオフセット投票を行う
     for c_idx, child in enumerate(items):
+        if stop_event is not None and stop_event.is_set():
+            return []
         if child["duration"] < min_child_duration:
             continue
 
@@ -931,10 +1088,18 @@ def find_containment_pairs(
             else:
                 verified_pairs.append(p)
 
-        if to_verify:
-            with ThreadPoolExecutor(max_workers=4) as executor:
-                future_to_pair = {
-                    executor.submit(
+        if to_verify and not (stop_event is not None and stop_event.is_set()):
+            executor = ThreadPoolExecutor(max_workers=4)
+            try:
+                next_idx = 0
+                future_to_pair = {}
+                pending = set()
+
+                while next_idx < len(to_verify) and len(pending) < 4:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    p = to_verify[next_idx]
+                    fut = executor.submit(
                         _verify_containment_visual,
                         p["parent"]["full_path"],
                         p["child"]["full_path"],
@@ -942,16 +1107,63 @@ def find_containment_pairs(
                         p["child"]["duration"],
                         p["child_match_start_sec"],
                         p["match_end_sec"],
-                    ): p
-                    for p in to_verify
-                }
-                for future in as_completed(future_to_pair):
-                    pair = future_to_pair[future]
-                    try:
-                        if future.result():
+                        16,
+                        0.35,
+                        stop_event,
+                    )
+                    future_to_pair[fut] = p
+                    pending.add(fut)
+                    next_idx += 1
+
+                while pending:
+                    done_futures, pending = wait(
+                        pending,
+                        timeout=0.2,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    is_stopping = stop_event is not None and stop_event.is_set()
+
+                    for future in done_futures:
+                        pair = future_to_pair.pop(future, None)
+                        if pair is None or is_stopping:
+                            continue
+                        try:
+                            if future.result():
+                                verified_pairs.append(pair)
+                        except Exception:
                             verified_pairs.append(pair)
-                    except Exception:
-                        verified_pairs.append(pair)
+
+                    if is_stopping:
+                        for fut in list(pending):
+                            if fut.cancel():
+                                pending.discard(fut)
+                                future_to_pair.pop(fut, None)
+                        continue
+
+                    while next_idx < len(to_verify) and len(pending) < 4:
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        p = to_verify[next_idx]
+                        fut = executor.submit(
+                            _verify_containment_visual,
+                            p["parent"]["full_path"],
+                            p["child"]["full_path"],
+                            p["match_start_sec"],
+                            p["child"]["duration"],
+                            p["child_match_start_sec"],
+                            p["match_end_sec"],
+                            16,
+                            0.35,
+                            stop_event,
+                        )
+                        future_to_pair[fut] = p
+                        pending.add(fut)
+                        next_idx += 1
+            finally:
+                executor.shutdown(wait=True, cancel_futures=True)
+
+        if stop_event is not None and stop_event.is_set():
+            return []
         pairs = verified_pairs
     else:
         for p in pairs:
@@ -974,10 +1186,11 @@ def rebuild_containment_pairs_cache(
     min_duration_diff: float = 2.0,
     min_coverage: float = 0.75,
     min_similarity: float = 0.88,
-) -> int:
+    stop_event: threading.Event | None = None,
+) -> int | None:
     """
     全キャッシュ動画から内包ペアを計算し、containment_pairs テーブルへ保存する。
-    保存したペア件数を返す。
+    保存したペア件数を返す。途中で停止された場合は既存テーブルを変更せず None を返す。
     """
     init_containment_db(db_path)
     pairs = find_containment_pairs(
@@ -990,7 +1203,11 @@ def rebuild_containment_pairs_cache(
         min_duration_diff=min_duration_diff,
         min_coverage=min_coverage,
         min_similarity=min_similarity,
+        stop_event=stop_event,
     )
+
+    if stop_event is not None and stop_event.is_set():
+        return None
 
     rows = [
         (

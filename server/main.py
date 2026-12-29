@@ -637,9 +637,13 @@ except ImportError:
 init_duplicates_db(DUPLICATES_DB_PATH)
 init_containment_db(DUPLICATES_DB_PATH)
 
+import threading
+
 def _make_initial_scan_state() -> dict:
     return {
         "is_scanning": False,
+        "is_stopping": False,
+        "was_stopped": False,
         "phase": None,
         "current": 0,
         "total": 0,
@@ -658,6 +662,8 @@ def _make_initial_scan_state() -> dict:
 
 def _reset_scan_state(state: dict, target_library: str | None, phase: str | None = None):
     state["is_scanning"] = True
+    state["is_stopping"] = False
+    state["was_stopped"] = False
     state["phase"] = phase
     state["current"] = 0
     state["total"] = 0
@@ -695,6 +701,7 @@ def _update_scan_progress(state: dict, info: dict):
 
 
 duplicate_scan_state = _make_initial_scan_state()
+duplicate_scan_stop_event = threading.Event()
 
 
 class DuplicateScanRequest(BaseModel):
@@ -704,9 +711,11 @@ class DuplicateScanRequest(BaseModel):
     run_async: bool = True
 
 
-def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force: bool):
-    _reset_scan_state(duplicate_scan_state, target_library, phase="extracting")
+class DuplicateScanStopRequest(BaseModel):
+    api_key: str
 
+
+def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force: bool):
     def _on_progress(info: dict):
         _update_scan_progress(duplicate_scan_state, info)
 
@@ -718,14 +727,20 @@ def _run_duplicate_scan_task(target_dir: str, target_library: str | None, force:
             max_workers=4,
             show_progress=False,
             progress_callback=_on_progress,
+            stop_event=duplicate_scan_stop_event,
         )
         duplicate_scan_state["last_result"] = result
     except Exception as e:
         logger.error(f"重複スキャン中にエラーが発生しました: {e}")
         duplicate_scan_state["error"] = str(e)
     finally:
+        was_stopped = duplicate_scan_stop_event.is_set()
+        duplicate_scan_state["was_stopped"] = was_stopped
+        duplicate_scan_state["is_stopping"] = False
         duplicate_scan_state["is_scanning"] = False
         duplicate_scan_state["phase"] = None
+        if was_stopped:
+            logger.info("同一動画の重複スキャンを途中停止しました（処理済み分はキャッシュ保存済み）")
 
 
 from fastapi.responses import FileResponse
@@ -820,8 +835,10 @@ async def scan_duplicates(request: DuplicateScanRequest, background_tasks: Backg
         target_dir = candidate_dir
         target_library = lib_name
 
+    duplicate_scan_stop_event.clear()
+    _reset_scan_state(duplicate_scan_state, target_library, phase="extracting")
+
     if request.run_async:
-        _reset_scan_state(duplicate_scan_state, target_library, phase="extracting")
         background_tasks.add_task(_run_duplicate_scan_task, target_dir, target_library, request.force)
         return {
             "status": "started",
@@ -831,10 +848,34 @@ async def scan_duplicates(request: DuplicateScanRequest, background_tasks: Backg
     else:
         _run_duplicate_scan_task(target_dir, target_library, request.force)
         return {
-            "status": "completed",
-            "message": "重複動画のスキャンが完了しました",
+            "status": "stopped" if duplicate_scan_state["was_stopped"] else "completed",
+            "message": "重複動画のスキャンを停止しました"
+            if duplicate_scan_state["was_stopped"]
+            else "重複動画のスキャンが完了しました",
             "scan_status": duplicate_scan_state,
         }
+
+
+@app.post("/api/duplicates/scan/stop")
+async def stop_duplicate_scan(request: DuplicateScanStopRequest):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    if not duplicate_scan_state["is_scanning"]:
+        return {
+            "status": "not_running",
+            "message": "現在スキャンは実行されていません",
+            "scan_status": duplicate_scan_state,
+        }
+
+    duplicate_scan_state["is_stopping"] = True
+    duplicate_scan_stop_event.set()
+    logger.info("同一動画の重複スキャン停止リクエストを受け付けました")
+    return {
+        "status": "stopping",
+        "message": "重複動画のスキャン停止を要求しました",
+        "scan_status": duplicate_scan_state,
+    }
 
 
 class DuplicateResolveRequest(BaseModel):
@@ -1069,11 +1110,10 @@ async def resolve_duplicates_batch(request: DuplicateResolveBatchRequest):
 
 # --- 内包型（切り抜き）重複動画検出 API ---
 containment_scan_state = _make_initial_scan_state()
+containment_scan_stop_event = threading.Event()
 
 
 def _run_containment_scan_task(target_dir: str, target_library: str | None, force: bool):
-    _reset_scan_state(containment_scan_state, target_library, phase="extracting")
-
     def _on_progress(info: dict):
         _update_scan_progress(containment_scan_state, info)
 
@@ -1086,28 +1126,40 @@ def _run_containment_scan_task(target_dir: str, target_library: str | None, forc
             max_workers=4,
             show_progress=False,
             progress_callback=_on_progress,
+            stop_event=containment_scan_stop_event,
         )
+        if result is not None:
+            containment_scan_state["last_result"] = result
     except Exception as e:
         logger.error(f"内包重複スキャン中にエラーが発生しました: {e}")
         containment_scan_state["error"] = str(e)
     finally:
-        # 途中終了・エラー時も含め、新規抽出が1件以上あればそこまでの結果でペアキャッシュを更新する
-        if result is not None or containment_scan_state["current"] > 0:
+        # ユーザー停止時は照合フェーズをスキップして即座に終了する（抽出済みキャッシュは保存済み）
+        if (
+            not containment_scan_stop_event.is_set()
+            and (result is not None or containment_scan_state["current"] > 0)
+        ):
             try:
                 containment_scan_state["phase"] = "matching"
                 matched_pairs = rebuild_containment_pairs_cache(
                     db_path=DUPLICATES_DB_PATH,
                     favorites_db_path=DB_PATH,
+                    stop_event=containment_scan_stop_event,
                 )
-                if result is not None:
+                if result is not None and matched_pairs is not None:
                     result["matched_pairs"] = matched_pairs
                     containment_scan_state["last_result"] = result
             except Exception as match_e:
                 logger.error(f"内包ペアキャッシュ更新中にエラーが発生しました: {match_e}")
                 if not containment_scan_state["error"]:
                     containment_scan_state["error"] = str(match_e)
+        was_stopped = containment_scan_stop_event.is_set()
+        containment_scan_state["was_stopped"] = was_stopped
+        containment_scan_state["is_stopping"] = False
         containment_scan_state["is_scanning"] = False
         containment_scan_state["phase"] = None
+        if was_stopped:
+            logger.info("内包型重複スキャンを途中停止しました（処理済み分はキャッシュ保存済み）")
 
 
 @app.get("/api/duplicates/containment")
@@ -1159,8 +1211,10 @@ async def scan_containment_duplicates(request: DuplicateScanRequest, background_
         target_dir = candidate_dir
         target_library = lib_name
 
+    containment_scan_stop_event.clear()
+    _reset_scan_state(containment_scan_state, target_library, phase="extracting")
+
     if request.run_async:
-        _reset_scan_state(containment_scan_state, target_library, phase="extracting")
         background_tasks.add_task(_run_containment_scan_task, target_dir, target_library, request.force)
         return {
             "status": "started",
@@ -1170,10 +1224,34 @@ async def scan_containment_duplicates(request: DuplicateScanRequest, background_
     else:
         _run_containment_scan_task(target_dir, target_library, request.force)
         return {
-            "status": "completed",
-            "message": "内包型重複動画のスキャンが完了しました",
+            "status": "stopped" if containment_scan_state["was_stopped"] else "completed",
+            "message": "内包型重複動画のスキャンを停止しました"
+            if containment_scan_state["was_stopped"]
+            else "内包型重複動画のスキャンが完了しました",
             "scan_status": containment_scan_state,
         }
+
+
+@app.post("/api/duplicates/containment/scan/stop")
+async def stop_containment_scan(request: DuplicateScanStopRequest):
+    if not SECRET_API_KEY or request.api_key != SECRET_API_KEY:
+        raise HTTPException(status_code=401, detail="APIキーが間違っています")
+
+    if not containment_scan_state["is_scanning"]:
+        return {
+            "status": "not_running",
+            "message": "現在内包スキャンは実行されていません",
+            "scan_status": containment_scan_state,
+        }
+
+    containment_scan_state["is_stopping"] = True
+    containment_scan_stop_event.set()
+    logger.info("内包型重複スキャン停止リクエストを受け付けました")
+    return {
+        "status": "stopping",
+        "message": "内包型重複スキャンの停止を要求しました",
+        "scan_status": containment_scan_state,
+    }
 
 
 # --- システムステータス API (クッキー有効期限 & ゴミ箱統計) ---

@@ -132,6 +132,25 @@ export const scanDuplicates = async ({ library = null, force = false, runAsync =
   return response.json();
 };
 
+export const stopDuplicateScan = async () => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/scan/stop`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      api_key: BACKEND_API_KEY,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '重複スキャンの停止に失敗しました');
+  }
+
+  return response.json();
+};
+
 export const getBackendVideoStreamUrl = (relPath) => {
   return `${BACKEND_URL}/api/videos/stream?rel_path=${encodeURIComponent(relPath)}`;
 };
@@ -229,6 +248,25 @@ export const scanContainmentDuplicates = async ({
   if (!response.ok) {
     const errorData = await response.json().catch(() => ({}));
     throw new Error(errorData.detail || '内包型重複スキャンの開始に失敗しました');
+  }
+
+  return response.json();
+};
+
+export const stopContainmentScan = async () => {
+  const response = await fetch(`${BACKEND_URL}/api/duplicates/containment/scan/stop`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      api_key: BACKEND_API_KEY,
+    }),
+  });
+
+  if (!response.ok) {
+    const errorData = await response.json().catch(() => ({}));
+    throw new Error(errorData.detail || '内包型重複スキャンの停止に失敗しました');
   }
 
   return response.json();

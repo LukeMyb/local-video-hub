@@ -1,9 +1,10 @@
 import os
 import sqlite3
+import threading
 import cv2
 import numpy as np
 import xml.etree.ElementTree as ET
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from pathlib import Path
 from tqdm import tqdm
 
@@ -71,10 +72,16 @@ def compute_frame_dhash_128(frame: np.ndarray) -> str:
     return f"{bits_h:016x}{bits_v:016x}"
 
 
-def extract_video_signature(video_path: str) -> dict | None:
+def extract_video_signature(
+    video_path: str,
+    stop_event: threading.Event | None = None,
+) -> dict | None:
     """
     動画ファイルからメタデータ（再生時間・解像度・FPS）と5フレームの知覚ハッシュを抽出する。
     """
+    if stop_event is not None and stop_event.is_set():
+        return None
+
     try:
         stat = os.stat(video_path)
     except OSError:
@@ -97,6 +104,8 @@ def extract_video_signature(video_path: str) -> dict | None:
 
         hashes = []
         for ratio in SAMPLE_RATIOS:
+            if stop_event is not None and stop_event.is_set():
+                return None
             target_idx = max(0, min(total_frames - 1, int(total_frames * ratio)))
             cap.set(cv2.CAP_PROP_POS_FRAMES, target_idx)
             ret, frame = cap.read()
@@ -290,10 +299,12 @@ def scan_and_cache_videos(
     max_workers: int = 4,
     show_progress: bool = True,
     progress_callback=None,
+    stop_event: threading.Event | None = None,
 ) -> dict:
     """
     mediaディレクトリ内の動画を走査し、新規・更新された動画のハッシュをSQLiteにキャッシュする。
     削除された動画のキャッシュは自動的にクリーンアップする。
+    stop_event がセットされた場合は未着手タスクを打ち切り、処理済み分を保存して安全終了する。
     """
     init_duplicates_db(db_path)
     video_files = collect_video_files(target_dir)
@@ -310,6 +321,8 @@ def scan_and_cache_videos(
     skipped_count = 0
 
     for vpath in video_files:
+        if stop_event is not None and stop_event.is_set():
+            break
         rel_path = normalize_rel_path(vpath)
         current_rel_paths.add(rel_path)
         try:
@@ -326,9 +339,12 @@ def scan_and_cache_videos(
 
         to_process.append(vpath)
 
-    # スキャン範囲がMEDIA_DIR全体の場合のみ、存在しなくなったファイルのキャッシュを削除
+    # スキャン範囲がMEDIA_DIR全体かつ停止されていない場合のみ、存在しなくなったファイルのキャッシュを削除
     removed_count = 0
-    if os.path.normcase(os.path.abspath(target_dir)) == os.path.normcase(os.path.abspath(MEDIA_DIR)):
+    if (
+        not (stop_event is not None and stop_event.is_set())
+        and os.path.normcase(os.path.abspath(target_dir)) == os.path.normcase(os.path.abspath(MEDIA_DIR))
+    ):
         stale_paths = set(cached_map.keys()) - current_rel_paths
         if stale_paths:
             with sqlite3.connect(db_path) as conn:
@@ -358,7 +374,7 @@ def scan_and_cache_videos(
 
     _emit_progress(0)
 
-    if to_process:
+    if to_process and not (stop_event is not None and stop_event.is_set()):
         pbar = tqdm(
             total=total_to_process,
             desc="ハッシュ計算中",
@@ -367,12 +383,29 @@ def scan_and_cache_videos(
             dynamic_ncols=True,
         )
         done_so_far = 0
+        executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
-            with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                future_to_path = {
-                    executor.submit(extract_video_signature, vp): vp for vp in to_process
-                }
-                for future in as_completed(future_to_path):
+            next_idx = 0
+            pending = set()
+
+            # 停止時に未着手タスクを即座に打ち切れるよう、並列数分だけ段階的に投入する
+            while next_idx < total_to_process and len(pending) < max_workers:
+                if stop_event is not None and stop_event.is_set():
+                    break
+                pending.add(
+                    executor.submit(extract_video_signature, to_process[next_idx], stop_event)
+                )
+                next_idx += 1
+
+            while pending:
+                done_futures, pending = wait(
+                    pending,
+                    timeout=0.2,
+                    return_when=FIRST_COMPLETED,
+                )
+                is_stopping = stop_event is not None and stop_event.is_set()
+
+                for future in done_futures:
                     try:
                         sig = future.result()
                         if sig is not None:
@@ -389,21 +422,41 @@ def scan_and_cache_videos(
                                 sig["frame_hashes"],
                             ))
                             processed_count += 1
-                        else:
+                            done_so_far += 1
+                            pbar.update(1)
+                        elif not is_stopping:
                             error_count += 1
+                            done_so_far += 1
+                            pbar.update(1)
                     except Exception:
-                        error_count += 1
-
-                    done_so_far += 1
-                    pbar.update(1)
+                        if not is_stopping:
+                            error_count += 1
+                            done_so_far += 1
+                            pbar.update(1)
 
                     if len(batch_rows) >= 20:
                         _save_hash_batch(db_path, batch_rows)
                         saved_in_run += len(batch_rows)
                         batch_rows.clear()
 
+                if done_futures:
                     _emit_progress(done_so_far)
+
+                if is_stopping:
+                    for fut in list(pending):
+                        if fut.cancel():
+                            pending.discard(fut)
+                    continue
+
+                while next_idx < total_to_process and len(pending) < max_workers:
+                    if stop_event is not None and stop_event.is_set():
+                        break
+                    pending.add(
+                        executor.submit(extract_video_signature, to_process[next_idx], stop_event)
+                    )
+                    next_idx += 1
         finally:
+            executor.shutdown(wait=True, cancel_futures=True)
             pbar.close()
             if batch_rows:
                 _save_hash_batch(db_path, batch_rows)
@@ -417,6 +470,7 @@ def scan_and_cache_videos(
         "skipped_cached": skipped_count,
         "removed_stale": removed_count,
         "errors": error_count,
+        "stopped": bool(stop_event is not None and stop_event.is_set()),
     }
 
 
