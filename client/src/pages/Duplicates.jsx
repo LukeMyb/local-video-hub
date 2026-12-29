@@ -38,6 +38,7 @@ import {
   getBackendVideoStreamUrl,
   resolveDuplicate,
   resolveDuplicatesBatch,
+  toggleFavorite,
 } from '../api/backend';
 import {
   getVideos,
@@ -102,6 +103,8 @@ function DuplicateGroupCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolveVideo,
+  togglingFavoriteFilename,
+  onToggleFavorite,
   isIgnoring = false,
   onIgnoreGroup,
   onClaimPlayback,
@@ -406,19 +409,23 @@ function DuplicateGroupCard({
 
                 {/* お気に入り & タグ数 */}
                 <div className="flex items-center justify-between gap-1 pt-1 border-t border-zinc-800/80 mt-auto">
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                  <button
+                    type="button"
+                    disabled={togglingFavoriteFilename === video.filename}
+                    onClick={() => onToggleFavorite?.(video.filename)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium transition-colors disabled:opacity-50 ${
                       video.is_favorite
-                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                        : 'text-zinc-500'
+                        ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30'
+                        : 'bg-zinc-800/70 hover:bg-zinc-700 text-zinc-400 hover:text-rose-300 border border-zinc-700/80'
                     }`}
+                    title={video.is_favorite ? 'お気に入りを解除' : 'お気に入りに追加'}
                   >
                     <Heart
                       size={12}
                       className={video.is_favorite ? 'fill-rose-400 text-rose-400' : ''}
                     />
-                    <span>{video.is_favorite ? 'お気に入り' : 'なし'}</span>
-                  </span>
+                    <span>お気に入り</span>
+                  </button>
 
                   <button
                     type="button"
@@ -492,6 +499,7 @@ export default function Duplicates() {
   const [isIgnoredPanelOpen, setIsIgnoredPanelOpen] = useState(false);
   const [ignoringId, setIgnoringId] = useState(null);
   const [unignoringId, setUnignoringId] = useState(null);
+  const [togglingFavoriteFilename, setTogglingFavoriteFilename] = useState(null);
   const [isRequestingStop, setIsRequestingStop] = useState(false);
   const [resolvingRelPath, setResolvingRelPath] = useState(null);
   const [isBulkResolving, setIsBulkResolving] = useState(false);
@@ -931,6 +939,39 @@ export default function Duplicates() {
     if (!keepVideo?.rel_path) return;
     await executeSingleResolve(targetVideo, [keepVideo.rel_path], releasePairPlayers);
   };
+
+  const handleToggleFavorite = useCallback(
+    async (filename) => {
+      if (!filename || togglingFavoriteFilename) return;
+      setTogglingFavoriteFilename(filename);
+      try {
+        const isFav = await toggleFavorite(filename);
+        setGroups((prev) =>
+          prev.map((g) => ({
+            ...g,
+            videos: g.videos.map((v) =>
+              v.filename === filename ? { ...v, is_favorite: isFav } : v
+            ),
+          }))
+        );
+        setContainmentPairs((prev) =>
+          prev.map((p) => ({
+            ...p,
+            parent:
+              p.parent.filename === filename ? { ...p.parent, is_favorite: isFav } : p.parent,
+            child:
+              p.child.filename === filename ? { ...p.child, is_favorite: isFav } : p.child,
+          }))
+        );
+      } catch (err) {
+        console.error(err);
+        alert(`お気に入りの更新エラー: ${err.message}`);
+      } finally {
+        setTogglingFavoriteFilename(null);
+      }
+    },
+    [togglingFavoriteFilename]
+  );
 
   const handleIgnoreExactGroup = async (group, releaseGroupPlayers) => {
     if (!group?.videos || group.videos.length < 2 || ignoringId) return;
@@ -1883,6 +1924,8 @@ export default function Duplicates() {
                   }
                   onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                   onResolvePairVideo={handleResolveContainmentVideo}
+                  togglingFavoriteFilename={togglingFavoriteFilename}
+                  onToggleFavorite={handleToggleFavorite}
                   isIgnoring={ignoringId === pair.pair_id}
                   onIgnorePair={handleIgnoreContainmentPair}
                   onClaimPlayback={claimCardPlayback}
@@ -1925,6 +1968,8 @@ export default function Duplicates() {
                 }
                 onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                 onResolveVideo={handleResolveVideo}
+                togglingFavoriteFilename={togglingFavoriteFilename}
+                onToggleFavorite={handleToggleFavorite}
                 isIgnoring={ignoringId === group.group_id}
                 onIgnoreGroup={handleIgnoreExactGroup}
                 onClaimPlayback={claimCardPlayback}

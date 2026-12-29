@@ -36,6 +36,8 @@ export function ContainmentPairCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolvePairVideo,
+  togglingFavoriteFilename = null,
+  onToggleFavorite,
   isIgnoring = false,
   onIgnorePair,
   onClaimPlayback,
@@ -411,19 +413,23 @@ export function ContainmentPairCard({
 
                 {/* お気に入り & タグ数 */}
                 <div className="flex items-center justify-between gap-1 pt-1 border-t border-zinc-800/80 mt-auto">
-                  <span
-                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                  <button
+                    type="button"
+                    disabled={togglingFavoriteFilename === video.filename}
+                    onClick={() => onToggleFavorite?.(video.filename)}
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[11px] font-medium transition-colors disabled:opacity-50 ${
                       video.is_favorite
-                        ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                        : 'text-zinc-500'
+                        ? 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30'
+                        : 'bg-zinc-800/70 hover:bg-zinc-700 text-zinc-400 hover:text-rose-300 border border-zinc-700/80'
                     }`}
+                    title={video.is_favorite ? 'お気に入りを解除' : 'お気に入りに追加'}
                   >
                     <Heart
                       size={12}
                       className={video.is_favorite ? 'fill-rose-400 text-rose-400' : ''}
                     />
-                    <span>{video.is_favorite ? 'お気に入り' : 'なし'}</span>
-                  </span>
+                    <span>お気に入り</span>
+                  </button>
 
                   <button
                     type="button"
