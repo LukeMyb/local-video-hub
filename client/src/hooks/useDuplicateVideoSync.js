@@ -1,10 +1,12 @@
 import { useRef, useEffect, useCallback } from 'react';
 
-const PROGRAMMATIC_SEEK_TTL_MS = 1500;
+const PROGRAMMATIC_SEEK_TTL_MS = 4000;
 const PROGRAMMATIC_SEEK_TOLERANCE_SEC = 0.5;
 const SEEKING_THROTTLE_MS = 80;
 const SEEKING_DIFF_THRESHOLD_SEC = 0.05;
-const SEEKED_DIFF_THRESHOLD_SEC = 0.15;
+const SEEKED_DIFF_THRESHOLD_SEC = 0.03;
+const BARRIER_SEEK_DIFF_THRESHOLD_SEC = 0.01;
+const SYNC_BARRIER_TIMEOUT_MS = 4000;
 const BEFORE_RANGE_PAUSE_THRESHOLD_SEC = -0.25;
 const END_EPSILON_SEC = 0.05;
 
@@ -37,6 +39,22 @@ function clampTimeToDuration(timeSec, duration) {
   return nonNegative;
 }
 
+function isVideoReadyForSyncedPlay(el, shouldPlay) {
+  if (!el || el.seeking) return false;
+  if (!shouldPlay) {
+    return el.readyState >= 1;
+  }
+  if (el.readyState >= 3) {
+    return true;
+  }
+  // 動画末尾付近ではブラウザが HAVE_CURRENT_DATA (2) 止まりになることがあるため許容する
+  return (
+    el.readyState >= 2 &&
+    Number.isFinite(el.duration) &&
+    el.duration - el.currentTime < 0.5
+  );
+}
+
 /**
  * 重複確認カード（同一動画グループ / 内包ペア）内の複数 <video> の
  * 同時再生中シーク同期を管理するカスタムフック。
@@ -56,6 +74,12 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
   const waitingForRangeRef = useRef(new Map());
   // 範囲外または末尾到達により自動停止・終了状態となった動画（範囲内復帰時に再開するため）
   const outOfRangePausedRef = useRef(new Set());
+  // 全動画のシーク・バッファ完了を待ってから一斉 play() するためのバリア管理
+  const syncBarrierIdRef = useRef(0);
+  const barrierCleanupRef = useRef(null);
+  const activeBarrierPathsRef = useRef(new Set());
+  const pendingBarrierRef = useRef(null);
+  const tryExecutePendingBarrierRef = useRef(null);
 
   useEffect(() => {
     entriesRef.current = entries;
@@ -65,9 +89,26 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
     isSimultaneousPlayingRef.current = isSimultaneousPlaying;
   }, [isSimultaneousPlaying]);
 
+  const cancelSyncBarrier = useCallback(() => {
+    syncBarrierIdRef.current += 1;
+    pendingBarrierRef.current = null;
+    activeBarrierPathsRef.current.clear();
+    if (barrierCleanupRef.current) {
+      barrierCleanupRef.current();
+      barrierCleanupRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cancelSyncBarrier();
+    };
+  }, [cancelSyncBarrier]);
+
   const registerVideoElement = useCallback((relPath, el) => {
     if (el) {
       videoRefs.current[relPath] = el;
+      tryExecutePendingBarrierRef.current?.();
     } else {
       delete videoRefs.current[relPath];
       programmaticSeeksRef.current.delete(relPath);
@@ -79,18 +120,20 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
   }, []);
 
   const clearPendingSync = useCallback(() => {
+    cancelSyncBarrier();
     pendingMetadataSeeksRef.current.clear();
     waitingForRangeRef.current.clear();
     outOfRangePausedRef.current.clear();
-  }, []);
+  }, [cancelSyncBarrier]);
 
   const resetSyncState = useCallback(() => {
+    cancelSyncBarrier();
     programmaticSeeksRef.current.clear();
     lastSeekingSyncAtRef.current.clear();
     pendingMetadataSeeksRef.current.clear();
     waitingForRangeRef.current.clear();
     outOfRangePausedRef.current.clear();
-  }, []);
+  }, [cancelSyncBarrier]);
 
   const releaseAllVideos = useCallback(() => {
     Object.values(videoRefs.current).forEach((el) => {
@@ -151,6 +194,223 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
       el.currentTime = targetTime;
     },
     [markProgrammaticSeek]
+  );
+
+  /**
+   * 複数動画を指定位置へシークし、全動画のシーク完了＆再生可能状態（canplay）が
+   * 揃ってから同一タイミングで一斉に play() を呼ぶバリア同期再生。
+   * まだ未マウントの <video> がある場合はマウント完了（ref登録）を待ってから開始する。
+   */
+  const executeBarrier = useCallback(
+    (barrierId, targets) => {
+      if (barrierId !== syncBarrierIdRef.current) return;
+
+      const cleanups = [];
+      const runCleanups = () => {
+        while (cleanups.length > 0) {
+          const fn = cleanups.pop();
+          try {
+            fn();
+          } catch {
+            // ignore
+          }
+        }
+      };
+      barrierCleanupRef.current = runCleanups;
+      activeBarrierPathsRef.current = new Set(targets.map((t) => t.relPath));
+
+      // 1. まず参加する全動画を一時停止し、シーク・バッファ待ち中に片側が先行するのを防ぐ
+      for (const { relPath } of targets) {
+        const el = videoRefs.current[relPath];
+        if (el && !el.paused) {
+          el.pause();
+        }
+        pendingMetadataSeeksRef.current.delete(relPath);
+      }
+
+      const waitForTarget = ({ relPath, targetTime, shouldPlay = true }) =>
+        new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            resolve();
+          };
+
+          const attachToElement = (el) => {
+            if (settled || barrierId !== syncBarrierIdRef.current) {
+              finish();
+              return;
+            }
+            if (!el) {
+              finish();
+              return;
+            }
+
+            if (!el.paused) {
+              el.pause();
+            }
+
+            let seekApplied = false;
+            const entry = entriesRef.current.find((item) => item.relPath === relPath);
+
+            const applySeekIfNeeded = () => {
+              if (seekApplied || el.readyState < 1) return;
+              seekApplied = true;
+              const duration = getEffectiveDuration(el, entry);
+              const clamped = clampTimeToDuration(targetTime, duration);
+              applyProgrammaticSeek(relPath, el, clamped, {
+                diffThreshold: BARRIER_SEEK_DIFF_THRESHOLD_SEC,
+              });
+            };
+
+            const checkReady = () => {
+              if (settled || barrierId !== syncBarrierIdRef.current) {
+                detach();
+                finish();
+                return;
+              }
+              if (videoRefs.current[relPath] !== el) {
+                // ストリームフォールバック等で要素が差し替わった場合は新要素に追従
+                detach();
+                const replacement = videoRefs.current[relPath];
+                if (replacement) {
+                  attachToElement(replacement);
+                } else {
+                  finish();
+                }
+                return;
+              }
+              if (el.readyState >= 1 && !seekApplied) {
+                applySeekIfNeeded();
+              }
+              if (seekApplied && isVideoReadyForSyncedPlay(el, shouldPlay)) {
+                detach();
+                finish();
+              }
+            };
+
+            const onError = () => {
+              detach();
+              // DuplicateVideoMedia がフォールバックURLで <video> を再マウントする余地を少し待つ
+              const retryTimer = setTimeout(() => {
+                if (settled || barrierId !== syncBarrierIdRef.current) {
+                  finish();
+                  return;
+                }
+                const nextEl = videoRefs.current[relPath];
+                if (nextEl && nextEl !== el) {
+                  attachToElement(nextEl);
+                } else {
+                  finish();
+                }
+              }, 120);
+              cleanups.push(() => clearTimeout(retryTimer));
+            };
+
+            const events = ['loadedmetadata', 'loadeddata', 'seeked', 'canplay', 'canplaythrough'];
+            const detach = () => {
+              events.forEach((ev) => el.removeEventListener(ev, checkReady));
+              el.removeEventListener('error', onError);
+            };
+            cleanups.push(detach);
+
+            events.forEach((ev) => el.addEventListener(ev, checkReady));
+            el.addEventListener('error', onError);
+
+            // リスナー登録後にシーク＆即時チェックを行う
+            checkReady();
+          };
+
+          attachToElement(videoRefs.current[relPath]);
+        });
+
+      const allReadyPromise = Promise.all(targets.map((t) => waitForTarget(t)));
+      let timeoutId = null;
+      const timeoutPromise = new Promise((resolve) => {
+        timeoutId = setTimeout(resolve, SYNC_BARRIER_TIMEOUT_MS);
+        cleanups.push(() => clearTimeout(timeoutId));
+      });
+
+      Promise.race([allReadyPromise, timeoutPromise]).then(() => {
+        if (barrierId !== syncBarrierIdRef.current) return;
+        runCleanups();
+        barrierCleanupRef.current = null;
+        activeBarrierPathsRef.current.clear();
+
+        // 全動画が準備完了した同一ティックで一斉に再生開始する
+        const elementsToPlay = [];
+        for (const { relPath, shouldPlay = true } of targets) {
+          const el = videoRefs.current[relPath];
+          if (!el) continue;
+          if (shouldPlay) {
+            elementsToPlay.push(el);
+          } else if (!el.paused) {
+            el.pause();
+          }
+        }
+        for (const el of elementsToPlay) {
+          el.play().catch(() => {});
+        }
+      });
+    },
+    [applyProgrammaticSeek]
+  );
+
+  const tryExecutePendingBarrier = useCallback(() => {
+    const pending = pendingBarrierRef.current;
+    if (!pending) return;
+    if (pending.barrierId !== syncBarrierIdRef.current) {
+      pendingBarrierRef.current = null;
+      return;
+    }
+    const allMounted = pending.targets.every((t) => !!videoRefs.current[t.relPath]);
+    if (!allMounted) return;
+
+    pendingBarrierRef.current = null;
+    executeBarrier(pending.barrierId, pending.targets);
+  }, [executeBarrier]);
+
+  useEffect(() => {
+    tryExecutePendingBarrierRef.current = tryExecutePendingBarrier;
+  }, [tryExecutePendingBarrier]);
+
+  const startSynchronizedPlayback = useCallback(
+    (targets) => {
+      if (!Array.isArray(targets) || targets.length === 0) return;
+      cancelSyncBarrier();
+      const barrierId = syncBarrierIdRef.current;
+
+      for (const { relPath } of targets) {
+        waitingForRangeRef.current.delete(relPath);
+        outOfRangePausedRef.current.delete(relPath);
+        pendingMetadataSeeksRef.current.delete(relPath);
+      }
+
+      const allMounted = targets.every((t) => !!videoRefs.current[t.relPath]);
+      if (allMounted) {
+        executeBarrier(barrierId, targets);
+        return;
+      }
+
+      // これからマウントされる <video> を ref 登録時に検知して即実行する
+      pendingBarrierRef.current = { barrierId, targets };
+      activeBarrierPathsRef.current = new Set(targets.map((t) => t.relPath));
+      const fallbackTimer = setTimeout(() => {
+        if (
+          pendingBarrierRef.current &&
+          pendingBarrierRef.current.barrierId === barrierId
+        ) {
+          const mountedTargets = targets.filter((t) => !!videoRefs.current[t.relPath]);
+          pendingBarrierRef.current = null;
+          if (mountedTargets.length > 0) {
+            executeBarrier(barrierId, mountedTargets);
+          }
+        }
+      }, 1500);
+      barrierCleanupRef.current = () => clearTimeout(fallbackTimer);
+    },
+    [cancelSyncBarrier, executeBarrier]
   );
 
   // 頭出しや一致箇所からの再生開始など、外部からの明示的なプログラムシーク用
@@ -247,6 +507,8 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
       const diffThreshold =
         eventType === 'seeked' ? SEEKED_DIFF_THRESHOLD_SEC : SEEKING_DIFF_THRESHOLD_SEC;
       const shouldPlayTarget = !sourceEl.paused && !sourceEl.ended;
+      const barrierTargets = [];
+      let needsBarrierSync = false;
 
       for (const targetEntry of currentEntries) {
         if (targetEntry.relPath === sourceRelPath) continue;
@@ -275,6 +537,24 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
           outOfRangePausedRef.current.delete(targetEntry.relPath);
         }
 
+        // 再生中の seeked 確定時は、相手動画のシーク完了まで操作側も一瞬待機してズレを防ぐ
+        if (eventType === 'seeked' && shouldPlayTarget && !isBeforeRange && !isPastEnd) {
+          barrierTargets.push({
+            relPath: targetEntry.relPath,
+            targetTime: clampedTarget,
+            shouldPlay: true,
+          });
+          if (
+            targetEl.readyState < 1 ||
+            targetEl.seeking ||
+            Math.abs(targetEl.currentTime - clampedTarget) >= diffThreshold ||
+            targetEl.paused
+          ) {
+            needsBarrierSync = true;
+          }
+          continue;
+        }
+
         if (targetEl.readyState < 1) {
           pendingMetadataSeeksRef.current.set(targetEntry.relPath, {
             targetTime: clampedTarget,
@@ -295,13 +575,24 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
           targetEl.play().catch(() => {});
         }
       }
+
+      if (needsBarrierSync && barrierTargets.length > 0) {
+        startSynchronizedPlayback([
+          { relPath: sourceRelPath, targetTime: sourceTime, shouldPlay: true },
+          ...barrierTargets,
+        ]);
+      }
     },
-    [applyProgrammaticSeek, isProgrammaticSeekEvent, isSyncActive]
+    [applyProgrammaticSeek, isProgrammaticSeekEvent, isSyncActive, startSynchronizedPlayback]
   );
 
   const handleVideoLoadedMetadata = useCallback(
     (relPath, el, initialSeekSec = 0) => {
       if (!el) return false;
+      // バリア同期再生が管理中の動画はバリア側でシークを制御するため二重シークしない
+      if (activeBarrierPathsRef.current.has(relPath)) {
+        return true;
+      }
       const entry = entriesRef.current.find((item) => item.relPath === relPath);
       const duration = getEffectiveDuration(el, entry);
 
@@ -410,6 +701,8 @@ export function useDuplicateVideoSync({ entries, isSimultaneousPlaying }) {
     videoRefs,
     registerVideoElement,
     seekVideoElement,
+    startSynchronizedPlayback,
+    cancelSyncBarrier,
     clearPendingSync,
     releaseAllVideos,
     handleVideoLoadedMetadata,

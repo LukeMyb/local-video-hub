@@ -13,7 +13,10 @@ import { getBackendVideoStreamUrl } from '../../api/backend';
 import { getImageUrl, getVideoStreamUrl } from '../../api/jellyfin';
 import { formatTime } from '../../utils/formatters';
 import { resumeAudioContext } from '../../utils/audioAnalyser';
-import { useDuplicateVideoSync } from '../../hooks/useDuplicateVideoSync';
+import {
+  useDuplicateVideoSync,
+  computeSyncedTargetTime,
+} from '../../hooks/useDuplicateVideoSync';
 import { DuplicateVideoMedia } from './DuplicateVideoMedia';
 
 function formatFileSize(bytes) {
@@ -72,7 +75,8 @@ export function ContainmentPairCard({
   const {
     videoRefs,
     registerVideoElement,
-    seekVideoElement,
+    startSynchronizedPlayback,
+    cancelSyncBarrier,
     clearPendingSync,
     releaseAllVideos,
     handleVideoLoadedMetadata,
@@ -94,34 +98,23 @@ export function ContainmentPairCard({
 
   const seekAndPlayBothFromMatch = () => {
     resumeAudioContext();
-    clearPendingSync();
     const pPath = parentVideo.rel_path;
     const cPath = childVideo.rel_path;
     const bothMounted = !!activePlayers[pPath] && !!activePlayers[cPath];
 
     if (!bothMounted) {
+      clearPendingSync();
       setActivePlayers({ [pPath]: true, [cPath]: true });
       setIsPairPlaying(true);
-      setTimeout(() => {
-        const pEl = videoRefs.current[pPath];
-        const cEl = videoRefs.current[cPath];
-        if (pEl) {
-          if (pEl.readyState >= 1) {
-            seekVideoElement(pPath, matchStartSec);
-          }
-          pEl.play().catch(() => {});
-        }
-        if (cEl) {
-          if (cEl.readyState >= 1) {
-            seekVideoElement(cPath, childMatchStartSec);
-          }
-          cEl.play().catch(() => {});
-        }
-      }, 100);
+      startSynchronizedPlayback([
+        { relPath: pPath, targetTime: matchStartSec, shouldPlay: true },
+        { relPath: cPath, targetTime: childMatchStartSec, shouldPlay: true },
+      ]);
       return;
     }
 
     if (isPairPlaying) {
+      cancelSyncBarrier();
       const pEl = videoRefs.current[pPath];
       const cEl = videoRefs.current[cPath];
       if (pEl) pEl.pause();
@@ -130,26 +123,41 @@ export function ContainmentPairCard({
     } else {
       const pEl = videoRefs.current[pPath];
       const cEl = videoRefs.current[cPath];
+      setIsPairPlaying(true);
+      if (pEl && cEl) {
+        const pTime = Number.isFinite(pEl.currentTime) ? pEl.currentTime : matchStartSec;
+        const rawChildTime = computeSyncedTargetTime(pTime, matchStartSec, childMatchStartSec);
+        const cDur =
+          Number.isFinite(cEl.duration) && cEl.duration > 0
+            ? cEl.duration
+            : Number(childVideo.duration) || null;
+        const isChildInRange =
+          rawChildTime >= -0.25 && (cDur === null || rawChildTime < cDur - 0.05);
+
+        if (isChildInRange) {
+          startSynchronizedPlayback([
+            { relPath: pPath, targetTime: pTime, shouldPlay: true },
+            { relPath: cPath, targetTime: Math.max(0, rawChildTime), shouldPlay: true },
+          ]);
+          return;
+        }
+        // 子動画が一致区間外にある場合は親動画のみ再生を再開する
+        pEl.play().catch(() => {});
+        return;
+      }
       if (pEl) pEl.play().catch(() => {});
       if (cEl) cEl.play().catch(() => {});
-      setIsPairPlaying(true);
     }
   };
 
   const handleRestartFromMatch = () => {
     resumeAudioContext();
     clearPendingSync();
-    const pEl = videoRefs.current[parentVideo.rel_path];
-    const cEl = videoRefs.current[childVideo.rel_path];
-    if (pEl) {
-      seekVideoElement(parentVideo.rel_path, matchStartSec, { queueIfNotReady: true });
-      pEl.play().catch(() => {});
-    }
-    if (cEl) {
-      seekVideoElement(childVideo.rel_path, childMatchStartSec, { queueIfNotReady: true });
-      cEl.play().catch(() => {});
-    }
     setIsPairPlaying(true);
+    startSynchronizedPlayback([
+      { relPath: parentVideo.rel_path, targetTime: matchStartSec, shouldPlay: true },
+      { relPath: childVideo.rel_path, targetTime: childMatchStartSec, shouldPlay: true },
+    ]);
   };
 
   const handleEnableSinglePlayer = (relPath) => {
@@ -267,6 +275,7 @@ export function ContainmentPairCard({
                 savedVolume={savedVolume}
                 savedIsMuted={savedIsMuted}
                 initialSeekSec={isParent ? matchStartSec : childMatchStartSec}
+                autoPlay={!isPairPlaying}
                 playButtonTitle={
                   isParent
                     ? `タップして一致開始位置 (${formatTime(matchStartSec)}) から再生`

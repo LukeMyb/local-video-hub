@@ -10,6 +10,7 @@ function ActiveVideoElement({
   savedVolume,
   savedIsMuted,
   initialSeekSec = 0,
+  autoPlay = true,
   onRegisterVideo,
   onMediaStateChange,
   onVideoLoadedMetadata,
@@ -102,7 +103,7 @@ function ActiveVideoElement({
       poster={poster || undefined}
       controls
       playsInline
-      autoPlay
+      autoPlay={autoPlay}
       className="w-full h-full object-contain bg-black"
     />
   );
@@ -119,6 +120,7 @@ export function DuplicateVideoMedia({
   savedVolume,
   savedIsMuted,
   initialSeekSec = 0,
+  autoPlay = true,
   playButtonTitle = 'タップしてこの場で再生',
   topLeftBadge = null,
   onEnableSinglePlayer,
@@ -150,6 +152,7 @@ export function DuplicateVideoMedia({
             savedVolume={savedVolume}
             savedIsMuted={savedIsMuted}
             initialSeekSec={initialSeekSec}
+            autoPlay={autoPlay}
             onRegisterVideo={onRegisterVideo}
             onMediaStateChange={setMediaState}
             onVideoLoadedMetadata={onVideoLoadedMetadata}

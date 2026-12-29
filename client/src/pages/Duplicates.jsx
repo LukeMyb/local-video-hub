@@ -115,6 +115,8 @@ function DuplicateGroupCard({
   const {
     videoRefs,
     registerVideoElement,
+    startSynchronizedPlayback,
+    cancelSyncBarrier,
     clearPendingSync,
     releaseAllVideos,
     handleVideoLoadedMetadata,
@@ -153,37 +155,43 @@ function DuplicateGroupCard({
     const allMounted = allRelPaths.every((p) => activePlayers[p]);
 
     if (!allMounted) {
-      // 全動画のインラインプレイヤーを起動して自動再生
+      // 全動画のインラインプレイヤーを起動し、準備完了を揃えてから同時再生
       const next = {};
       allRelPaths.forEach((p) => {
         next[p] = true;
       });
       setActivePlayers(next);
       setIsGroupPlaying(true);
-      setTimeout(() => {
-        allRelPaths.forEach((p) => {
-          const el = videoRefs.current[p];
-          if (el) {
-            el.play().catch(() => {});
-          }
-        });
-      }, 80);
+      startSynchronizedPlayback(
+        allRelPaths.map((relPath) => ({
+          relPath,
+          targetTime: 0,
+          shouldPlay: true,
+        }))
+      );
       return;
     }
 
     // 既にマウント済みの場合は一括再生 / 一括一時停止を切り替え
     if (isGroupPlaying) {
+      cancelSyncBarrier();
       allRelPaths.forEach((p) => {
         const el = videoRefs.current[p];
         if (el) el.pause();
       });
       setIsGroupPlaying(false);
     } else {
-      allRelPaths.forEach((p) => {
-        const el = videoRefs.current[p];
-        if (el) el.play().catch(() => {});
-      });
+      const firstEl = videoRefs.current[allRelPaths[0]];
+      const baseTime =
+        firstEl && Number.isFinite(firstEl.currentTime) ? firstEl.currentTime : 0;
       setIsGroupPlaying(true);
+      startSynchronizedPlayback(
+        allRelPaths.map((relPath) => ({
+          relPath,
+          targetTime: baseTime,
+          shouldPlay: true,
+        }))
+      );
     }
   };
 
@@ -279,6 +287,7 @@ function DuplicateGroupCard({
                 anyPlayerActive={anyPlayerActive}
                 savedVolume={savedVolume}
                 savedIsMuted={savedIsMuted}
+                autoPlay={!isGroupPlaying}
                 onEnableSinglePlayer={() => handleEnableSinglePlayer(video.rel_path)}
                 onOpenFullPlayer={jfItem ? () => onOpenFullPlayer(jfItem.Id) : null}
                 onRegisterVideo={registerVideoElement}
