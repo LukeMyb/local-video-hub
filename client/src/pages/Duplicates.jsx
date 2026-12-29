@@ -97,6 +97,8 @@ function DuplicateGroupCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolveVideo,
+  onClaimPlayback,
+  onReleasePlayback,
 }) {
   const [activePlayers, setActivePlayers] = useState({});
   const [isGroupPlaying, setIsGroupPlaying] = useState(false);
@@ -136,6 +138,35 @@ function DuplicateGroupCard({
     );
   }, []);
 
+  const cardId = group.group_id;
+
+  const pauseCardPlayback = useCallback(() => {
+    cancelSyncBarrier();
+    Object.values(videoRefs.current).forEach((el) => {
+      if (el) {
+        el.autoplay = false;
+        if (!el.paused) {
+          el.pause();
+        }
+      }
+    });
+    setIsGroupPlaying(false);
+  }, [cancelSyncBarrier, videoRefs]);
+
+  useEffect(() => {
+    return () => {
+      onReleasePlayback?.(cardId);
+    };
+  }, [cardId, onReleasePlayback]);
+
+  const handleCardVideoPlay = useCallback(
+    (relPath) => {
+      onClaimPlayback?.(cardId, pauseCardPlayback);
+      handleVideoPlay(relPath);
+    },
+    [cardId, onClaimPlayback, pauseCardPlayback, handleVideoPlay]
+  );
+
   // グループ内での最大解像度・最大ファイルサイズを計算（優れている方をハイライトするため）
   const { maxPixels, minPixels, maxSize, minSize } = useMemo(() => {
     const pixelsList = group.videos.map((v) => (v.width || 0) * (v.height || 0));
@@ -156,6 +187,7 @@ function DuplicateGroupCard({
 
     if (!allMounted) {
       // 全動画のインラインプレイヤーを起動し、準備完了を揃えてから同時再生
+      onClaimPlayback?.(cardId, pauseCardPlayback);
       const next = {};
       allRelPaths.forEach((p) => {
         next[p] = true;
@@ -180,7 +212,9 @@ function DuplicateGroupCard({
         if (el) el.pause();
       });
       setIsGroupPlaying(false);
+      onReleasePlayback?.(cardId);
     } else {
+      onClaimPlayback?.(cardId, pauseCardPlayback);
       const firstEl = videoRefs.current[allRelPaths[0]];
       const baseTime =
         firstEl && Number.isFinite(firstEl.currentTime) ? firstEl.currentTime : 0;
@@ -197,15 +231,17 @@ function DuplicateGroupCard({
 
   const handleEnableSinglePlayer = (relPath) => {
     resumeAudioContext();
+    onClaimPlayback?.(cardId, pauseCardPlayback);
     setActivePlayers((prev) => ({ ...prev, [relPath]: true }));
   };
 
   const releaseGroupPlayers = useCallback(() => {
+    onReleasePlayback?.(cardId);
     releaseAllVideos();
     setSoundActiveMap({});
     setActivePlayers({});
     setIsGroupPlaying(false);
-  }, [releaseAllVideos]);
+  }, [cardId, onReleasePlayback, releaseAllVideos]);
 
   const anyPlayerActive = group.videos.some((v) => !!activePlayers[v.rel_path]);
 
@@ -296,7 +332,7 @@ function DuplicateGroupCard({
                 onVideoSeeking={handleVideoSeeking}
                 onVideoSeeked={handleVideoSeeked}
                 onVideoTimeUpdate={handleVideoTimeUpdate}
-                onVideoPlay={handleVideoPlay}
+                onVideoPlay={handleCardVideoPlay}
                 onVideoEnded={handleVideoEnded}
               />
 
@@ -436,6 +472,22 @@ export default function Duplicates() {
   const [savedVolume] = useLocalStorage('jellyfin_volume', 100);
   const [savedIsMuted] = useLocalStorage('jellyfin_isMuted', false);
   const scrollToTopBtnRef = useRef(null);
+  // 画面全体で1つのグループ/ペアのみ再生するよう排他制御するコーディネーター
+  const activePlaybackRef = useRef({ id: null, pause: null });
+
+  const claimCardPlayback = useCallback((cardId, pauseFn) => {
+    const current = activePlaybackRef.current;
+    if (current.id && current.id !== cardId && current.pause) {
+      current.pause();
+    }
+    activePlaybackRef.current = { id: cardId, pause: pauseFn };
+  }, []);
+
+  const releaseCardPlayback = useCallback((cardId) => {
+    if (activePlaybackRef.current.id === cardId) {
+      activePlaybackRef.current = { id: null, pause: null };
+    }
+  }, []);
 
   // スクロール検知（上に戻るボタンの制御：300pxより下かつ上スクロール時のみ表示）
   useEffect(() => {
@@ -1587,6 +1639,8 @@ export default function Duplicates() {
                   }
                   onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                   onResolvePairVideo={handleResolveContainmentVideo}
+                  onClaimPlayback={claimCardPlayback}
+                  onReleasePlayback={releaseCardPlayback}
                 />
               ))}
             </div>
@@ -1625,6 +1679,8 @@ export default function Duplicates() {
                 }
                 onOpenFullPlayer={(itemId) => navigate(`/player/${itemId}`)}
                 onResolveVideo={handleResolveVideo}
+                onClaimPlayback={claimCardPlayback}
+                onReleasePlayback={releaseCardPlayback}
               />
             ))}
           </div>

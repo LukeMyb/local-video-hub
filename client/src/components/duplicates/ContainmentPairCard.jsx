@@ -1,4 +1,4 @@
-import { useState, useMemo, useCallback } from 'react';
+import { useState, useMemo, useCallback, useEffect } from 'react';
 import {
   Play,
   Pause,
@@ -35,6 +35,8 @@ export function ContainmentPairCard({
   onOpenTags,
   onOpenFullPlayer,
   onResolvePairVideo,
+  onClaimPlayback,
+  onReleasePlayback,
 }) {
   const [activePlayers, setActivePlayers] = useState({});
   const [isPairPlaying, setIsPairPlaying] = useState(false);
@@ -96,6 +98,35 @@ export function ContainmentPairCard({
     );
   }, []);
 
+  const cardId = pair.pair_id;
+
+  const pauseCardPlayback = useCallback(() => {
+    cancelSyncBarrier();
+    Object.values(videoRefs.current).forEach((el) => {
+      if (el) {
+        el.autoplay = false;
+        if (!el.paused) {
+          el.pause();
+        }
+      }
+    });
+    setIsPairPlaying(false);
+  }, [cancelSyncBarrier, videoRefs]);
+
+  useEffect(() => {
+    return () => {
+      onReleasePlayback?.(cardId);
+    };
+  }, [cardId, onReleasePlayback]);
+
+  const handleCardVideoPlay = useCallback(
+    (relPath) => {
+      onClaimPlayback?.(cardId, pauseCardPlayback);
+      handleVideoPlay(relPath);
+    },
+    [cardId, onClaimPlayback, pauseCardPlayback, handleVideoPlay]
+  );
+
   const seekAndPlayBothFromMatch = () => {
     resumeAudioContext();
     const pPath = parentVideo.rel_path;
@@ -103,6 +134,7 @@ export function ContainmentPairCard({
     const bothMounted = !!activePlayers[pPath] && !!activePlayers[cPath];
 
     if (!bothMounted) {
+      onClaimPlayback?.(cardId, pauseCardPlayback);
       clearPendingSync();
       setActivePlayers({ [pPath]: true, [cPath]: true });
       setIsPairPlaying(true);
@@ -120,7 +152,9 @@ export function ContainmentPairCard({
       if (pEl) pEl.pause();
       if (cEl) cEl.pause();
       setIsPairPlaying(false);
+      onReleasePlayback?.(cardId);
     } else {
+      onClaimPlayback?.(cardId, pauseCardPlayback);
       const pEl = videoRefs.current[pPath];
       const cEl = videoRefs.current[cPath];
       setIsPairPlaying(true);
@@ -152,6 +186,7 @@ export function ContainmentPairCard({
 
   const handleRestartFromMatch = () => {
     resumeAudioContext();
+    onClaimPlayback?.(cardId, pauseCardPlayback);
     clearPendingSync();
     setIsPairPlaying(true);
     startSynchronizedPlayback([
@@ -162,15 +197,17 @@ export function ContainmentPairCard({
 
   const handleEnableSinglePlayer = (relPath) => {
     resumeAudioContext();
+    onClaimPlayback?.(cardId, pauseCardPlayback);
     setActivePlayers((prev) => ({ ...prev, [relPath]: true }));
   };
 
   const releasePairPlayers = useCallback(() => {
+    onReleasePlayback?.(cardId);
     releaseAllVideos();
     setSoundActiveMap({});
     setActivePlayers({});
     setIsPairPlaying(false);
-  }, [releaseAllVideos]);
+  }, [cardId, onReleasePlayback, releaseAllVideos]);
 
   const parentPixels = (parentVideo.width || 0) * (parentVideo.height || 0);
   const childPixels = (childVideo.width || 0) * (childVideo.height || 0);
@@ -302,7 +339,7 @@ export function ContainmentPairCard({
                 onVideoSeeking={handleVideoSeeking}
                 onVideoSeeked={handleVideoSeeked}
                 onVideoTimeUpdate={handleVideoTimeUpdate}
-                onVideoPlay={handleVideoPlay}
+                onVideoPlay={handleCardVideoPlay}
                 onVideoEnded={handleVideoEnded}
               />
 
